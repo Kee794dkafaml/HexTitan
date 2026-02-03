@@ -1,0 +1,25 @@
+# 忽略构建目录
+build/
+out/
+
+# 忽略IDE配置
+.vscode/
+.idea/
+*.suo
+*.user
+
+# 忽略编译生成的文件
+*.exe
+*.dll
+*.lib
+*.pdb
+*.obj
+
+# 忽略巨大的第三方库 (我们刚才下载的那些)
+# 以后谁下载代码，谁自己去配置环境，不要传到代码库里
+libs/onnxruntime/
+libs/onnxruntime*/
+
+# 忽略压缩包
+*.zip
+*.tar.gz
