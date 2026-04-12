@@ -1,25 +1,46 @@
-# 忽略构建目录
-build/
-out/
+# ========================
+# HexTitan Monorepo Ignore
+# ========================
 
-# 忽略IDE配置
+# --- System & IDE ---
 .vscode/
+.vs/
 .idea/
-*.suo
-*.user
+*.log
+Thumbs.db
+Desktop.ini
 
-# 忽略编译生成的文件
-*.exe
-*.dll
-*.lib
+# --- Engine (C++ Artifacts) ---
+Engine/build/
+Engine/out/
+Engine/bin/
+Engine/*.exe
+Engine/*.dll
+Engine/*.lib
+Engine/*.pdb
+Engine/*.obj
+# 忽略 Engine 下的第三方库源文件 (如果是 copy 进去的)
+Engine/libs/onnxruntime/
+*.exp
+*.ilk
+
+# --- Training (Python Artifacts) ---
+Training/__pycache__/
+Training/.venv/
+Training/env/
+Training/hextitan_env/
+*.py[cod]
+
+# --- Data & Models (DO NOT COMMIT LARGE FILES) ---
+Training/data/
+Training/models/
+*.sgf
+*.json
+*.jsonl
+*.gz
+*.zip
+# Build directories
+build/
+build-vs/
 *.pdb
 *.obj
-
-# 忽略巨大的第三方库 (我们刚才下载的那些)
-# 以后谁下载代码，谁自己去配置环境，不要传到代码库里
-libs/onnxruntime/
-libs/onnxruntime*/
-
-# 忽略压缩包
-*.zip
-*.tar.gz
