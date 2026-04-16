@@ -39,6 +39,7 @@ namespace fs = std::filesystem;
 // ---------------------------------------------------------------------------
 static std::optional<std::string> getEnvString(const char* name)
 {
+#ifdef _WIN32
     char* raw = nullptr;
     size_t len = 0;
     if (_dupenv_s(&raw, &len, name) != 0 || raw == nullptr) {
@@ -48,6 +49,14 @@ static std::optional<std::string> getEnvString(const char* name)
     std::string value(raw);
     std::free(raw);
     return value;
+#else
+    const char* raw = std::getenv(name);
+    if (raw == nullptr) {
+        return std::nullopt;
+    }
+
+    return std::string(raw);
+#endif
 }
 
 static int getEnvInt(const char* name, int fallback, int minValue = 1)

@@ -207,7 +207,7 @@ def evaluate_candidate_vs_best(log):
     arena_exe = os.path.join(PROJECT_ROOT, "build", "bin", "HexTitan_Arena.exe")
     best_model = os.path.join(BACKUP_DIR, "hextitan_v2_rl.onnx")
     candidate_model = os.path.join(MODELS_DIR, "hextitan_v2_rl.onnx")
-    num_games = 40  # 40 games for robust evaluation
+    num_games = 100  # 100 games for robust evaluation
 
     if not os.path.exists(best_model):
         log.info("No backup model found (first iteration). Auto-accepting candidate.")
