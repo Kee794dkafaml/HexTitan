@@ -12,6 +12,7 @@ Key differences from SL train.py:
 """
 
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Tuple, Optional
@@ -199,6 +200,52 @@ class RLHexDataset(Dataset):
 # =============================================================================
 # Training Functions
 # =============================================================================
+def create_dataloader(
+    dataset: Dataset,
+    config: Config,
+    num_workers: int,
+) -> DataLoader:
+    """Create a DataLoader with the requested worker count."""
+    loader_kwargs = {
+        "dataset": dataset,
+        "batch_size": config.BATCH_SIZE,
+        "shuffle": True,
+        "num_workers": num_workers,
+        "pin_memory": config.PIN_MEMORY,
+        "drop_last": True,
+        "persistent_workers": num_workers > 0,
+    }
+    if num_workers > 0:
+        loader_kwargs["prefetch_factor"] = config.PREFETCH_FACTOR
+    return DataLoader(**loader_kwargs)
+
+
+def validate_dataloader(
+    dataset: Dataset,
+    config: Config,
+    requested_workers: int,
+) -> tuple[DataLoader, int]:
+    """
+    Validate DataLoader worker startup and fall back to single-process loading
+    when Windows multiprocessing is denied by the local environment.
+    """
+    dataloader = create_dataloader(dataset, config, requested_workers)
+    if requested_workers == 0:
+        return dataloader, 0
+
+    try:
+        iterator = iter(dataloader)
+        del iterator
+        return dataloader, requested_workers
+    except PermissionError as exc:
+        print(
+            "[DataLoader] Worker startup failed with PermissionError. "
+            "Retrying with num_workers=0.\n"
+            f"[DataLoader] Details: {exc}"
+        )
+        return create_dataloader(dataset, config, 0), 0
+
+
 def train_one_epoch(
     model: nn.Module,
     dataloader: DataLoader,
@@ -356,7 +403,12 @@ def main() -> None:
 
     # Device setup
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA is not available. This script requires a GPU.")
+        raise RuntimeError(
+            "CUDA is not available. This script requires a GPU.\n"
+            f"Python: {sys.executable}\n"
+            f"PyTorch: {torch.__version__}\n"
+            f"Torch CUDA: {torch.version.cuda}"
+        )
 
     # Optimize convolution kernels for fixed-size inputs
     torch.backends.cudnn.benchmark = True
@@ -413,19 +465,11 @@ def main() -> None:
 
     cpu_count = os.cpu_count() or config.NUM_WORKERS or 1
     effective_workers = min(config.NUM_WORKERS, max(cpu_count - 2, 0))
-    loader_kwargs = {
-        "dataset": dataset,
-        "batch_size": config.BATCH_SIZE,
-        "shuffle": True,
-        "num_workers": effective_workers,
-        "pin_memory": config.PIN_MEMORY,
-        "drop_last": True,
-        "persistent_workers": effective_workers > 0,
-    }
-    if effective_workers > 0:
-        loader_kwargs["prefetch_factor"] = config.PREFETCH_FACTOR
-
-    dataloader = DataLoader(**loader_kwargs)
+    dataloader, effective_workers = validate_dataloader(
+        dataset,
+        config,
+        effective_workers,
+    )
 
     print(f"Batches per epoch: {len(dataloader)}")
     print(f"DataLoader workers: {effective_workers}")

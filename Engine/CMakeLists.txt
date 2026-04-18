@@ -34,61 +34,50 @@ include_directories(${ONNX_ROOT}/include)
 link_directories(${ONNX_ROOT}/lib)
 
 # =============================================================================
-# Dependencies via FetchContent (OFFICIAL GITHUB REPOS)
+# Dependencies from local vendored sources (no network access required)
 # =============================================================================
-include(FetchContent)
+set(HEX_EXTERNAL_DIR ${CMAKE_SOURCE_DIR}/../external)
+set(GLFW_SOURCE_DIR ${HEX_EXTERNAL_DIR}/glfw)
+set(GLAD_SOURCE_DIR ${HEX_EXTERNAL_DIR}/glad)
+set(IMGUI_SOURCE_DIR ${HEX_EXTERNAL_DIR}/imgui)
+
+foreach(dep_dir IN ITEMS ${GLFW_SOURCE_DIR} ${GLAD_SOURCE_DIR} ${IMGUI_SOURCE_DIR})
+    if(NOT EXISTS ${dep_dir})
+        message(FATAL_ERROR
+            "Required local dependency not found: ${dep_dir}\n"
+            "Expected vendored sources under ${HEX_EXTERNAL_DIR}.")
+    endif()
+endforeach()
 
 # -----------------------------------------------------------------------------
-# 1. GLFW (Official)
+# 1. GLFW
 # -----------------------------------------------------------------------------
 set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
 set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
-
-FetchContent_Declare(
-    glfw
-    GIT_REPOSITORY https://github.com/glfw/glfw.git
-    GIT_TAG        3.3.8
-)
-FetchContent_MakeAvailable(glfw)
+add_subdirectory(${GLFW_SOURCE_DIR} ${CMAKE_BINARY_DIR}/external/glfw)
 
 # -----------------------------------------------------------------------------
-# 2. Glad (Official libigl mirror)
-# Using this to bypass the "Python generator" error on Windows
+# 2. Glad
 # -----------------------------------------------------------------------------
-FetchContent_Declare(
-    glad
-    GIT_REPOSITORY https://github.com/libigl/libigl-glad.git
-    GIT_TAG        09b4969
-)
-FetchContent_MakeAvailable(glad)
-
-# -----------------------------------------------------------------------------
-# 3. ImGui (Official)
-# -----------------------------------------------------------------------------
-FetchContent_Declare(
-    imgui
-    GIT_REPOSITORY https://github.com/ocornut/imgui.git
-    GIT_TAG        docking
-)
-FetchContent_MakeAvailable(imgui)
+add_subdirectory(${GLAD_SOURCE_DIR} ${CMAKE_BINARY_DIR}/external/glad)
 
 # Create ImGui library manually
 add_library(imgui STATIC
-    ${imgui_SOURCE_DIR}/imgui.cpp
-    ${imgui_SOURCE_DIR}/imgui_demo.cpp
-    ${imgui_SOURCE_DIR}/imgui_draw.cpp
-    ${imgui_SOURCE_DIR}/imgui_tables.cpp
-    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+    ${IMGUI_SOURCE_DIR}/imgui.cpp
+    ${IMGUI_SOURCE_DIR}/imgui_demo.cpp
+    ${IMGUI_SOURCE_DIR}/imgui_draw.cpp
+    ${IMGUI_SOURCE_DIR}/imgui_tables.cpp
+    ${IMGUI_SOURCE_DIR}/imgui_widgets.cpp
     # Backends
-    ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
-    ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
+    ${IMGUI_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
+    ${IMGUI_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
 )
 
 target_include_directories(imgui PUBLIC
-    ${imgui_SOURCE_DIR}
-    ${imgui_SOURCE_DIR}/backends
+    ${IMGUI_SOURCE_DIR}
+    ${IMGUI_SOURCE_DIR}/backends
 )
 
 # ImGui needs glad headers

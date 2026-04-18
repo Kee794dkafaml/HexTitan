@@ -8,6 +8,8 @@ Usage:
     1. Copy selfplay_data.jsonl to the project root directory.
     2. Run this script:  python semi_auto_trainer.py
     3. The script archives the data, trains, evaluates, and exits.
+    4. Or rebuild an archived iteration:
+       python semi_auto_trainer.py --archive-iteration 10022
 
 Experience replay: maintains a sliding window of the last MAX_REPLAY_FILES
 iterations to prevent catastrophic forgetting.
@@ -23,13 +25,21 @@ import shutil
 import logging
 import time
 import subprocess
+import argparse
+
+from trainer_runtime import (
+    PROJECT_ROOT,
+    TRAINING_DIR,
+    log_training_runtime,
+    resolve_engine_executable,
+    run_logged_arena_command,
+    run_training_python,
+    write_json_atomic,
+)
 
 # =============================================================================
 # Configuration
 # =============================================================================
-TRAINING_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(TRAINING_DIR)
-
 SELFPLAY_OUTPUT = os.path.join(PROJECT_ROOT, "selfplay_data.jsonl")
 
 ARCHIVE_DIR = os.path.join(TRAINING_DIR, "archive")
@@ -42,6 +52,61 @@ BEST_ONNX = os.path.join(MODELS_DIR, "hextitan_v2_rl.onnx")
 
 MAX_REPLAY_FILES = 20
 MAX_OPPONENT_POOL_MODELS = 12
+ARENA_NUM_GAMES = 100
+ARENA_ACCEPT_THRESHOLD = 0.55
+
+
+def parse_args():
+    """Parse optional rebuild arguments."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run a single RL training iteration from project-root selfplay data "
+            "or rebuild a specific archived iteration."
+        )
+    )
+    parser.add_argument(
+        "--archive-iteration",
+        type=int,
+        help=(
+            "Reuse Training/archive/data_iter_<N>.jsonl as the source data and "
+            "rebuild that exact iteration number locally."
+        ),
+    )
+    return parser.parse_args()
+
+
+def archive_file_path(iteration):
+    """Return the archive path for a specific iteration."""
+    return os.path.join(ARCHIVE_DIR, f"data_iter_{iteration}.jsonl")
+
+
+def archive_iteration_from_path(path):
+    """Extract the integer iteration id from an archive file path."""
+    return int(
+        os.path.basename(path)
+        .replace("data_iter_", "")
+        .replace(".jsonl", "")
+    )
+
+
+def list_archived_files(max_iteration=None):
+    """List archived self-play files, optionally capped at an iteration."""
+    all_files = sorted(
+        glob.glob(os.path.join(ARCHIVE_DIR, "data_iter_*.jsonl")),
+        key=archive_iteration_from_path,
+    )
+    if max_iteration is None:
+        return all_files
+    return [
+        fpath
+        for fpath in all_files
+        if archive_iteration_from_path(fpath) <= max_iteration
+    ]
+
+
+def arena_result_file_path(iteration):
+    """Return the persisted Arena result path for one iteration."""
+    return os.path.join(ARCHIVE_DIR, f"arena_result_iter_{iteration}.json")
 
 
 # =============================================================================
@@ -78,7 +143,7 @@ def setup_logging():
 # =============================================================================
 # Pipeline Steps
 # =============================================================================
-def step_archive_and_merge(iteration, log):
+def step_archive_and_merge(iteration, log, archive_source=None):
     """Step 1: Archive new data and build the experience-replay buffer."""
     log.info("=" * 60)
     log.info("STEP 1: Archiving data & building replay buffer...")
@@ -86,21 +151,20 @@ def step_archive_and_merge(iteration, log):
 
     os.makedirs(ARCHIVE_DIR, exist_ok=True)
 
-    # Archive the freshly generated file
-    archive_name = f"data_iter_{iteration}.jsonl"
-    archive_path = os.path.join(ARCHIVE_DIR, archive_name)
-    shutil.move(SELFPLAY_OUTPUT, archive_path)
-    log.info(f"Archived: {archive_name}")
+    if archive_source is None:
+        archive_name = f"data_iter_{iteration}.jsonl"
+        archive_path = archive_file_path(iteration)
+        shutil.move(SELFPLAY_OUTPUT, archive_path)
+        log.info(f"Archived: {archive_name}")
+    else:
+        archive_path = archive_source
+        archive_name = os.path.basename(archive_source)
+        if not os.path.exists(archive_path):
+            raise FileNotFoundError(f"Archived self-play data not found: {archive_path}")
+        log.info(f"Reusing archived data: {archive_name}")
 
     # Gather all archived iterations, sorted by iteration number
-    all_files = sorted(
-        glob.glob(os.path.join(ARCHIVE_DIR, "data_iter_*.jsonl")),
-        key=lambda f: int(
-            os.path.basename(f)
-            .replace("data_iter_", "")
-            .replace(".jsonl", "")
-        ),
-    )
+    all_files = list_archived_files(max_iteration=iteration)
     log.info(f"Total archived iterations: {len(all_files)}")
 
     # Select the most recent MAX_REPLAY_FILES iterations
@@ -174,66 +238,70 @@ def update_opponent_pool(iteration, log):
         log.info(f"Opponent pool pruned: {os.path.basename(stale)}")
 
 
-def step_train(log):
+def step_train(log, training_python):
     """Step 3: Run data preparation then RL training."""
     log.info("=" * 60)
     log.info("STEP 3: Preparing data & training...")
     log.info("=" * 60)
 
     # 3a: Convert JSONL -> memmap tensors
-    log.info("Running prepare_rl_data.py...")
-    subprocess.run(
-        [sys.executable, "prepare_rl_data.py"],
-        check=True,
-        cwd=TRAINING_DIR,
-    )
+    log.info(f"Running prepare_rl_data.py with {training_python}...")
+    run_training_python(training_python, "prepare_rl_data.py", env=os.environ.copy())
     log.info("Data preparation complete.")
 
     # 3b: Train the network
-    log.info("Running train_rl.py...")
-    subprocess.run(
-        [sys.executable, "train_rl.py"],
-        check=True,
-        cwd=TRAINING_DIR,
-    )
+    log.info(f"Running train_rl.py with {training_python}...")
+    run_training_python(training_python, "train_rl.py", env=os.environ.copy())
     log.info("Training complete.")
 
 
-def evaluate_candidate_vs_best(log):
+def evaluate_candidate_vs_best(iteration, log):
     """
     Call C++ Arena to evaluate Candidate (new) vs Best (old).
     Requires a win rate > 55% to accept the Candidate.
     """
-    arena_exe = os.path.join(PROJECT_ROOT, "build", "bin", "HexTitan_Arena.exe")
+    arena_exe = resolve_engine_executable("HexTitan_Arena")
     best_model = os.path.join(BACKUP_DIR, "hextitan_v2_rl.onnx")
     candidate_model = os.path.join(MODELS_DIR, "hextitan_v2_rl.onnx")
-    num_games = 100  # 100 games for robust evaluation
+    result_path = arena_result_file_path(iteration)
 
     if not os.path.exists(best_model):
         log.info("No backup model found (first iteration). Auto-accepting candidate.")
-        return True
+        result = {
+            "accepted": True,
+            "accept_threshold": ARENA_ACCEPT_THRESHOLD,
+            "arena_exe": arena_exe,
+            "best_model": best_model,
+            "candidate_model": candidate_model,
+            "cwd": PROJECT_ROOT,
+            "finished_at": None,
+            "iteration": iteration,
+            "num_games": 0,
+            "result_found": False,
+            "result_path": result_path,
+            "started_at": None,
+            "status": "AUTO_ACCEPT_NO_BACKUP",
+        }
+        write_json_atomic(result_path, result)
+        return result
 
-    log.info(f"Starting Arena: Candidate vs Best ({num_games} games)...")
-    try:
-        result = subprocess.run(
-            [arena_exe, best_model, candidate_model, str(num_games)],
-            capture_output=True, text=True, check=True, cwd=PROJECT_ROOT
-        )
-
-        # Parse output
-        for line in result.stdout.split('\n'):
-            if "[ARENA_RESULT]" in line:
-                log.info(f"Arena Output: {line.strip()}")
-                parts = line.strip().split()
-                win_rate = float(parts[-1])
-                return win_rate >= 0.55  # Require > 55% win rate
-
-        log.error("Failed to parse [ARENA_RESULT] from Arena output!")
-        return False
-
-    except subprocess.CalledProcessError as e:
-        log.error(f"Arena execution failed:\n{e.stdout}\n{e.stderr}")
-        return False
+    log.info(f"Resolved Arena exe: {arena_exe}")
+    log.info(f"Arena result file: {result_path}")
+    log.info(f"Starting Arena: Candidate vs Best ({ARENA_NUM_GAMES} games)...")
+    return run_logged_arena_command(
+        [arena_exe, best_model, candidate_model, str(ARENA_NUM_GAMES)],
+        log=log,
+        cwd=PROJECT_ROOT,
+        result_path=result_path,
+        metadata={
+            "arena_exe": arena_exe,
+            "best_model": best_model,
+            "candidate_model": candidate_model,
+            "iteration": iteration,
+            "num_games": ARENA_NUM_GAMES,
+        },
+        accept_threshold=ARENA_ACCEPT_THRESHOLD,
+    )
 
 
 def step_evaluate_and_update(iteration, log):
@@ -242,7 +310,16 @@ def step_evaluate_and_update(iteration, log):
     log.info("STEP 4: Evaluating candidate model...")
     log.info("=" * 60)
 
-    accepted = evaluate_candidate_vs_best(log)
+    arena_result = evaluate_candidate_vs_best(iteration, log)
+    accepted = arena_result["accepted"]
+    log.info(f"Arena status : {arena_result['status']}")
+    log.info(f"Arena record : {arena_result['result_path']}")
+    if arena_result.get("result_found"):
+        log.info(
+            "Arena summary: "
+            f"{arena_result['candidate_wins']}/{arena_result['total_games']} wins "
+            f"(win rate {arena_result['win_rate']:.4f})"
+        )
 
     if accepted:
         log.info("ACCEPTED: New model passed evaluation. Keeping new weights.")
@@ -265,7 +342,9 @@ def step_evaluate_and_update(iteration, log):
 # Main (single-iteration)
 # =============================================================================
 def main():
+    args = parse_args()
     log = setup_logging()
+    archive_iteration = args.archive_iteration
 
     log.info("#" * 60)
     log.info("#  HexTitan Semi-Auto RL Trainer (single iteration)")
@@ -273,75 +352,93 @@ def main():
     log.info("#" * 60)
     log.info(f"Project root  : {PROJECT_ROOT}")
     log.info(f"Training dir  : {TRAINING_DIR}")
+    try:
+        log.info(f"Arena exe     : {resolve_engine_executable('HexTitan_Arena')}")
+    except FileNotFoundError as exc:
+        log.warning(str(exc))
     log.info(f"Replay window : last {MAX_REPLAY_FILES} iterations")
     log.info(f"Opponent pool : keep last {MAX_OPPONENT_POOL_MODELS} accepted models")
     log.info("")
+    training_python, _ = log_training_runtime(log)
 
-    # Pre-flight: ensure selfplay_data.jsonl exists
-    if not os.path.exists(SELFPLAY_OUTPUT):
+    os.makedirs(ARCHIVE_DIR, exist_ok=True)
+
+    if archive_iteration is not None:
+        archive_source = archive_file_path(archive_iteration)
+        if not os.path.exists(archive_source):
+            log.error(f"Archived self-play data not found: {archive_source}")
+            sys.exit(1)
+
+        iteration = archive_iteration
+        size_mb = os.path.getsize(archive_source) / (1024 * 1024)
+        log.info(f"Local rebuild mode: iteration {iteration}")
+        log.info(f"Archived source : {archive_source} ({size_mb:.1f} MB)")
+    else:
+        archive_source = None
+        if not os.path.exists(SELFPLAY_OUTPUT):
+            log.error(
+                f"selfplay_data.jsonl not found at: {SELFPLAY_OUTPUT}\n"
+                "Please copy the self-play data file to the project root before running."
+            )
+            sys.exit(1)
+
+        size_mb = os.path.getsize(SELFPLAY_OUTPUT) / (1024 * 1024)
+        log.info(f"Found selfplay_data.jsonl ({size_mb:.1f} MB)")
+
+        existing = list_archived_files()
+        if existing:
+            last_iter = max(archive_iteration_from_path(f) for f in existing)
+            iteration = last_iter + 1
+            log.info(
+                f"Resuming from iteration {iteration} ({len(existing)} archives found)"
+            )
+        else:
+            iteration = 1
+            log.info("Starting fresh (no existing archives)")
+
+    existing = list_archived_files(max_iteration=iteration)
+    if archive_iteration is not None and not existing:
         log.error(
-            f"selfplay_data.jsonl not found at: {SELFPLAY_OUTPUT}\n"
-            "Please copy the self-play data file to the project root before running."
+            f"No archived replay data found up to iteration {iteration}. "
+            "Cannot rebuild replay buffer."
         )
         sys.exit(1)
 
-    size_mb = os.path.getsize(SELFPLAY_OUTPUT) / (1024 * 1024)
-    log.info(f"Found selfplay_data.jsonl ({size_mb:.1f} MB)")
-
-    # Determine iteration number from existing archives
-    os.makedirs(ARCHIVE_DIR, exist_ok=True)
-    existing = glob.glob(os.path.join(ARCHIVE_DIR, "data_iter_*.jsonl"))
-    if existing:
-        last_iter = max(
-            int(
-                os.path.basename(f)
-                .replace("data_iter_", "")
-                .replace(".jsonl", "")
-            )
-            for f in existing
-        )
-        iteration = last_iter + 1
-        log.info(f"Resuming from iteration {iteration} ({len(existing)} archives found)")
+    if archive_iteration is not None:
+        log.info("Run label     : LOCAL_REBUILD")
     else:
-        iteration = 1
-        log.info("Starting fresh (no existing archives)")
+        log.info("Run label     : STANDARD")
 
     iter_start = time.time()
     log.info("")
     log.info("=" * 60)
-    log.info(f"  ITERATION {iteration}")
+    if archive_iteration is not None:
+        log.info(f"  ITERATION {iteration} [LOCAL REBUILD]")
+    else:
+        log.info(f"  ITERATION {iteration}")
     log.info("=" * 60)
 
     try:
-        step_archive_and_merge(iteration, log)
+        step_archive_and_merge(iteration, log, archive_source=archive_source)
         step_backup(log)
-        step_train(log)
+        step_train(log, training_python)
         accepted = step_evaluate_and_update(iteration, log)
 
         elapsed = time.time() - iter_start
         log.info("")
         log.info(f"Iteration {iteration} complete in {elapsed / 60:.1f} minutes")
+        if archive_iteration is not None:
+            log.info(f"Local rebuild iteration: {iteration}")
         log.info(
             f"Result: {'ACCEPTED - new model is now best' if accepted else 'REJECTED - rolled back to previous best'}"
         )
         log.info("#" * 60)
-        log.info("#  Done. Exiting.")
-        log.info("#" * 60)
-        log.info(f"Iteration {iteration} complete in {elapsed / 60:.1f} minutes")
-        log.info(
-            f"Result: {'ACCEPTED - new model is now best' if accepted else 'REJECTED - rolled back to previous best'}"
-        )
-        log.info("#" * 60)
-        
-        # ========= 请在这里加上这 3 行安全锁 =========
         if os.path.exists(SELFPLAY_OUTPUT):
             os.remove(SELFPLAY_OUTPUT)
             log.info("Safety Lock: Removed merged selfplay_data.jsonl. Waiting for new cloud data.")
-        # ============================================
 
         log.info("#  Done. Exiting.")
         log.info("#" * 60)
-        sys.exit(0)
         sys.exit(0)
 
     except Exception as e:

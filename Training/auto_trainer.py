@@ -19,13 +19,19 @@ import logging
 import time
 import subprocess
 
+from trainer_runtime import (
+    PROJECT_ROOT,
+    TRAINING_DIR,
+    log_training_runtime,
+    resolve_engine_executable,
+    run_logged_arena_command,
+    run_training_python,
+    write_json_atomic,
+)
+
 # =============================================================================
 # Configuration
 # =============================================================================
-TRAINING_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(TRAINING_DIR)
-
-SELFPLAY_EXE = os.path.join(PROJECT_ROOT, "build", "bin", "HexTitan_SelfPlay.exe")
 SELFPLAY_OUTPUT = os.path.join(PROJECT_ROOT, "selfplay_data.jsonl")
 
 ARCHIVE_DIR = os.path.join(TRAINING_DIR, "archive")
@@ -39,6 +45,8 @@ BEST_ONNX = os.path.join(MODELS_DIR, "hextitan_v2_rl.onnx")
 MAX_REPLAY_FILES = 20
 MAX_OPPONENT_POOL_MODELS = 12
 RETRY_WAIT_SECONDS = 60
+ARENA_NUM_GAMES = 100
+ARENA_ACCEPT_THRESHOLD = 0.55
 
 
 # =============================================================================
@@ -72,6 +80,11 @@ def setup_logging():
     return logger
 
 
+def arena_result_file_path(iteration):
+    """Return the persisted Arena result path for one iteration."""
+    return os.path.join(ARCHIVE_DIR, f"arena_result_iter_{iteration}.json")
+
+
 # =============================================================================
 # Pipeline Steps
 # =============================================================================
@@ -81,16 +94,16 @@ def step_generate(log):
     log.info("STEP 1: Generating self-play data...")
     log.info("=" * 60)
 
-    if not os.path.exists(SELFPLAY_EXE):
-        raise FileNotFoundError(f"SelfPlay executable not found: {SELFPLAY_EXE}")
+    selfplay_exe = resolve_engine_executable("HexTitan_SelfPlay")
 
     # Remove stale output so the exe creates a fresh file (it opens with ios::app)
     if os.path.exists(SELFPLAY_OUTPUT):
         os.remove(SELFPLAY_OUTPUT)
         log.info(f"Removed stale {SELFPLAY_OUTPUT}")
 
-    log.info(f"Running: {SELFPLAY_EXE}")
-    subprocess.run([SELFPLAY_EXE], check=True, cwd=PROJECT_ROOT)
+    log.info(f"Resolved SelfPlay exe: {selfplay_exe}")
+    log.info(f"Running: {selfplay_exe}")
+    subprocess.run([selfplay_exe], check=True, cwd=PROJECT_ROOT)
 
     if not os.path.exists(SELFPLAY_OUTPUT):
         raise FileNotFoundError(
@@ -200,66 +213,70 @@ def update_opponent_pool(iteration, log):
         log.info(f"Opponent pool pruned: {os.path.basename(stale)}")
 
 
-def step_train(log):
+def step_train(log, training_python):
     """Step 4: Run data preparation then RL training."""
     log.info("=" * 60)
     log.info("STEP 4: Preparing data & training...")
     log.info("=" * 60)
 
     # 4a: Convert JSONL -> memmap tensors
-    log.info("Running prepare_rl_data.py...")
-    subprocess.run(
-        [sys.executable, "prepare_rl_data.py"],
-        check=True,
-        cwd=TRAINING_DIR,
-    )
+    log.info(f"Running prepare_rl_data.py with {training_python}...")
+    run_training_python(training_python, "prepare_rl_data.py", env=os.environ.copy())
     log.info("Data preparation complete.")
 
     # 4b: Train the network
-    log.info("Running train_rl.py...")
-    subprocess.run(
-        [sys.executable, "train_rl.py"],
-        check=True,
-        cwd=TRAINING_DIR,
-    )
+    log.info(f"Running train_rl.py with {training_python}...")
+    run_training_python(training_python, "train_rl.py", env=os.environ.copy())
     log.info("Training complete.")
 
 
-def evaluate_candidate_vs_best(log):
+def evaluate_candidate_vs_best(iteration, log):
     """
     Step 5: Call C++ Arena to evaluate Candidate (new) vs Best (old).
     Requires a win rate > 55% to accept the Candidate.
     """
-    arena_exe = os.path.join(PROJECT_ROOT, "build", "bin", "HexTitan_Arena.exe")
+    arena_exe = resolve_engine_executable("HexTitan_Arena")
     best_model = os.path.join(BACKUP_DIR, "hextitan_v2_rl.onnx")
     candidate_model = os.path.join(MODELS_DIR, "hextitan_v2_rl.onnx")
-    num_games = 100  # 100 games for robust evaluation
+    result_path = arena_result_file_path(iteration)
 
     if not os.path.exists(best_model):
         log.info("No backup model found (first iteration). Auto-accepting candidate.")
-        return True
+        result = {
+            "accepted": True,
+            "accept_threshold": ARENA_ACCEPT_THRESHOLD,
+            "arena_exe": arena_exe,
+            "best_model": best_model,
+            "candidate_model": candidate_model,
+            "cwd": PROJECT_ROOT,
+            "finished_at": None,
+            "iteration": iteration,
+            "num_games": 0,
+            "result_found": False,
+            "result_path": result_path,
+            "started_at": None,
+            "status": "AUTO_ACCEPT_NO_BACKUP",
+        }
+        write_json_atomic(result_path, result)
+        return result
 
-    log.info(f"Starting Arena: Candidate vs Best ({num_games} games)...")
-    try:
-        result = subprocess.run(
-            [arena_exe, best_model, candidate_model, str(num_games)],
-            capture_output=True, text=True, check=True, cwd=PROJECT_ROOT
-        )
-
-        # Parse output
-        for line in result.stdout.split('\n'):
-            if "[ARENA_RESULT]" in line:
-                log.info(f"Arena Output: {line.strip()}")
-                parts = line.strip().split()
-                win_rate = float(parts[-1])
-                return win_rate >= 0.55  # Require > 55% win rate
-
-        log.error("Failed to parse [ARENA_RESULT] from Arena output!")
-        return False
-
-    except subprocess.CalledProcessError as e:
-        log.error(f"Arena execution failed:\n{e.stdout}\n{e.stderr}")
-        return False
+    log.info(f"Resolved Arena exe: {arena_exe}")
+    log.info(f"Arena result file: {result_path}")
+    log.info(f"Starting Arena: Candidate vs Best ({ARENA_NUM_GAMES} games)...")
+    return run_logged_arena_command(
+        [arena_exe, best_model, candidate_model, str(ARENA_NUM_GAMES)],
+        log=log,
+        cwd=PROJECT_ROOT,
+        result_path=result_path,
+        metadata={
+            "arena_exe": arena_exe,
+            "best_model": best_model,
+            "candidate_model": candidate_model,
+            "iteration": iteration,
+            "num_games": ARENA_NUM_GAMES,
+        },
+        accept_threshold=ARENA_ACCEPT_THRESHOLD,
+    )
 
 
 def step_evaluate_and_update(iteration, log):
@@ -268,7 +285,16 @@ def step_evaluate_and_update(iteration, log):
     log.info("STEP 5: Evaluating candidate model...")
     log.info("=" * 60)
 
-    accepted = evaluate_candidate_vs_best(log)
+    arena_result = evaluate_candidate_vs_best(iteration, log)
+    accepted = arena_result["accepted"]
+    log.info(f"Arena status : {arena_result['status']}")
+    log.info(f"Arena record : {arena_result['result_path']}")
+    if arena_result.get("result_found"):
+        log.info(
+            "Arena summary: "
+            f"{arena_result['candidate_wins']}/{arena_result['total_games']} wins "
+            f"(win rate {arena_result['win_rate']:.4f})"
+        )
 
     if accepted:
         log.info("ACCEPTED: New model passed evaluation. Keeping new weights.")
@@ -299,10 +325,16 @@ def main():
     log.info("#" * 60)
     log.info(f"Project root  : {PROJECT_ROOT}")
     log.info(f"Training dir  : {TRAINING_DIR}")
-    log.info(f"SelfPlay exe  : {SELFPLAY_EXE}")
+    try:
+        log.info(
+            f"SelfPlay exe  : {resolve_engine_executable('HexTitan_SelfPlay')}"
+        )
+    except FileNotFoundError as exc:
+        log.warning(str(exc))
     log.info(f"Replay window : last {MAX_REPLAY_FILES} iterations")
     log.info(f"Opponent pool : keep last {MAX_OPPONENT_POOL_MODELS} accepted models")
     log.info("")
+    training_python, _ = log_training_runtime(log)
 
     # Determine starting iteration from existing archives
     os.makedirs(ARCHIVE_DIR, exist_ok=True)
@@ -336,7 +368,7 @@ def main():
             step_generate(log)
             step_archive_and_merge(iteration, log)
             step_backup(log)
-            step_train(log)
+            step_train(log, training_python)
 
             accepted = step_evaluate_and_update(iteration, log)
             if accepted:
