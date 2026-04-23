@@ -1,11 +1,13 @@
 import io
 import json
 import logging
+import os
 import sys
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -95,6 +97,194 @@ class RunLoggedArenaCommandTests(unittest.TestCase):
         persisted = json.loads(result_path.read_text(encoding="utf-8"))
         self.assertEqual(persisted["status"], "MISSING_RESULT")
         self.assertFalse(persisted["accepted"])
+
+    def test_build_arena_result_path_supports_stage_labels(self):
+        archive_dir = Path(self.tempdir.name) / "archive"
+
+        default_path = trainer_runtime.build_arena_result_path(
+            str(archive_dir),
+            10023,
+        )
+        labeled_path = trainer_runtime.build_arena_result_path(
+            str(archive_dir),
+            10023,
+            "smoke_10021",
+        )
+
+        self.assertEqual(
+            default_path,
+            str(archive_dir / "arena_result_iter_10023.json"),
+        )
+        self.assertEqual(
+            labeled_path,
+            str(archive_dir / "arena_result_iter_10023_smoke_10021.json"),
+        )
+
+    def test_write_skipped_arena_result_persists_skip_metadata(self):
+        result_path = Path(self.tempdir.name) / "arena_result_iter_10023_gate_10021.json"
+
+        result = trainer_runtime.write_skipped_arena_result(
+            str(result_path),
+            iteration=10023,
+            stage_label="gate_10021",
+            num_games=100,
+            accept_threshold=0.55,
+            best_model="accepted_iter_10021.onnx",
+            candidate_model="candidate.onnx",
+            skip_reason="smoke_10021_below_threshold",
+        )
+
+        self.assertEqual(result["status"], "SKIPPED_BY_SMOKE")
+        self.assertFalse(result["accepted"])
+        self.assertFalse(result["result_found"])
+        self.assertEqual(result["num_games"], 100)
+        self.assertEqual(result["skip_reason"], "smoke_10021_below_threshold")
+
+        persisted = json.loads(result_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["status"], "SKIPPED_BY_SMOKE")
+        self.assertEqual(persisted["stage_label"], "gate_10021")
+
+    def test_build_iteration_summary_path_uses_stable_name(self):
+        archive_dir = Path(self.tempdir.name) / "archive"
+
+        summary_path = trainer_runtime.build_iteration_summary_path(
+            str(archive_dir),
+            10024,
+        )
+
+        self.assertEqual(
+            summary_path,
+            str(archive_dir / "iteration_summary_iter_10024.json"),
+        )
+
+    def test_collect_selfplay_stats_summarizes_modes_and_pool_hits(self):
+        archive_path = Path(self.tempdir.name) / "data_iter_10024.jsonl"
+        archive_path.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "game_mode": "mirror",
+                            "red_model": "primary",
+                            "blue_model": "primary",
+                            "moves": [0, 1],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "game_mode": "historical_pool",
+                            "red_model": "pool_00_accepted_iter_10021",
+                            "blue_model": "primary",
+                            "moves": [2],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "game_mode": "historical_pool",
+                            "red_model": "primary",
+                            "blue_model": "pool_01_anchor_v2_rl",
+                            "moves": [3],
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        stats = trainer_runtime.collect_selfplay_stats(str(archive_path))
+
+        self.assertEqual(stats["total_games"], 3)
+        self.assertEqual(stats["mode_counts"]["mirror"], 1)
+        self.assertEqual(stats["mode_counts"]["historical_pool"], 2)
+        self.assertEqual(stats["pool_hit_counts"]["pool_00_accepted_iter_10021"], 1)
+        self.assertEqual(stats["pool_hit_counts"]["pool_01_anchor_v2_rl"], 1)
+        self.assertGreater(stats["size_mb"], 0.0)
+
+    def test_collect_prepare_data_summary_reads_meta_n_samples(self):
+        output_dir = Path(self.tempdir.name) / "rl_memmap"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        meta_path = output_dir / "meta.npz"
+
+        import numpy as np
+
+        np.savez(meta_path, n_samples=42)
+
+        summary = trainer_runtime.collect_prepare_data_summary(str(output_dir))
+
+        self.assertEqual(summary["meta_path"], str(meta_path))
+        self.assertEqual(summary["n_samples"], 42)
+
+    def test_write_iteration_summary_persists_payload(self):
+        archive_dir = Path(self.tempdir.name) / "archive"
+        payload = {
+            "iteration": 10024,
+            "run_label": "LOCAL_REBUILD",
+            "accepted": False,
+            "mode_counts": {"mirror": 95},
+        }
+
+        summary_path = trainer_runtime.write_iteration_summary(
+            str(archive_dir),
+            10024,
+            payload,
+        )
+
+        persisted = json.loads(Path(summary_path).read_text(encoding="utf-8"))
+        self.assertEqual(persisted["iteration"], 10024)
+        self.assertEqual(persisted["run_label"], "LOCAL_REBUILD")
+        self.assertEqual(persisted["mode_counts"]["mirror"], 95)
+
+    def test_run_training_python_logs_subprocess_output(self):
+        logger, stream = self.make_logger()
+        script_path = Path(self.tempdir.name) / "fake_training.py"
+        script_path.write_text(
+            textwrap.dedent(
+                """
+                print("prepare step")
+                print("train step")
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        trainer_runtime.run_training_python(
+            logger,
+            sys.executable,
+            str(script_path),
+        )
+
+        output = stream.getvalue()
+        self.assertIn(f"[{script_path.name}] prepare step", output)
+        self.assertIn(f"[{script_path.name}] train step", output)
+
+    def test_run_training_python_raises_structured_error_on_failure(self):
+        logger, stream = self.make_logger()
+        script_path = Path(self.tempdir.name) / "fake_training_fail.py"
+        script_path.write_text(
+            textwrap.dedent(
+                """
+                print("before boom")
+                raise RuntimeError("boom")
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        with self.assertRaises(trainer_runtime.TrainingScriptError) as exc_info:
+            trainer_runtime.run_training_python(
+                logger,
+                sys.executable,
+                str(script_path),
+            )
+
+        err = exc_info.exception
+        self.assertEqual(err.script_name, str(script_path))
+        self.assertEqual(err.exit_code, 1)
+        self.assertIn("before boom", err.last_output_lines)
+        self.assertEqual(err.cwd, trainer_runtime.TRAINING_DIR)
+        self.assertEqual(err.python_exe, sys.executable)
+        self.assertIn(f"[{script_path.name}] before boom", stream.getvalue())
 
 
 if __name__ == "__main__":

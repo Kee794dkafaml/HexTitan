@@ -30,11 +30,18 @@ import argparse
 from trainer_runtime import (
     PROJECT_ROOT,
     TRAINING_DIR,
+    TrainingScriptError,
+    build_arena_result_path,
+    collect_prepare_data_summary,
+    collect_selfplay_stats,
+    evaluate_staged_candidate,
     log_training_runtime,
     resolve_engine_executable,
     run_logged_arena_command,
     run_training_python,
+    write_iteration_summary,
     write_json_atomic,
+    write_skipped_arena_result,
 )
 
 # =============================================================================
@@ -50,10 +57,30 @@ OPPONENT_POOL_DIR = os.path.join(MODELS_DIR, "opponent_pool")
 BEST_PTH = os.path.join(MODELS_DIR, "best_model_rl.pth")
 BEST_ONNX = os.path.join(MODELS_DIR, "hextitan_v2_rl.onnx")
 
+PRIMARY_BASELINE_ONNX = os.path.join(OPPONENT_POOL_DIR, "accepted_iter_10021.onnx")
+SECONDARY_BASELINE_ONNX = BEST_ONNX
+SECONDARY_POOL_ANCHOR_ONNX = os.path.join(OPPONENT_POOL_DIR, "anchor_v2_rl.onnx")
+WEAK_BENCHMARK_ONNX = os.path.join(MODELS_DIR, "hextitan_v1.onnx")
+
 MAX_REPLAY_FILES = 20
 MAX_OPPONENT_POOL_MODELS = 12
+SMOKE_ARENA_NUM_GAMES = 20
+SMOKE_ARENA_ACCEPT_THRESHOLD = 0.65
 ARENA_NUM_GAMES = 100
 ARENA_ACCEPT_THRESHOLD = 0.55
+TREND_ARENA_NUM_GAMES = 20
+
+CONTROLLED_SELFPLAY_GAMES = 150
+CONTROLLED_SELFPLAY_POOL_KEEP = 2
+CONTROLLED_SELFPLAY_POOL_RATIO = 0.10
+
+RECOVERED_10021_PTH_CANDIDATES = [
+    os.path.join(OPPONENT_POOL_DIR, "accepted_iter_10021.pth"),
+    os.path.join(MODELS_DIR, "accepted_iter_10021.pth"),
+    os.path.join(BACKUP_DIR, "accepted_iter_10021.pth"),
+    os.path.join(ARCHIVE_DIR, "best_model_rl_iter_10021.pth"),
+]
+RL_MEMMAP_DIR = os.path.join(TRAINING_DIR, "data", "processed", "rl_memmap")
 
 
 def parse_args():
@@ -104,9 +131,9 @@ def list_archived_files(max_iteration=None):
     ]
 
 
-def arena_result_file_path(iteration):
-    """Return the persisted Arena result path for one iteration."""
-    return os.path.join(ARCHIVE_DIR, f"arena_result_iter_{iteration}.json")
+def arena_result_file_path(iteration, label=None):
+    """Return the persisted Arena result path for one iteration/stage."""
+    return build_arena_result_path(ARCHIVE_DIR, iteration, label)
 
 
 # =============================================================================
@@ -187,6 +214,16 @@ def step_archive_and_merge(iteration, log, archive_source=None):
     size_mb = os.path.getsize(SELFPLAY_OUTPUT) / (1024 * 1024)
     log.info(f"Replay buffer ready: {total_games} games ({size_mb:.1f} MB)")
 
+    archive_stats = collect_selfplay_stats(archive_path)
+    return {
+        "archive_name": archive_name,
+        "archive_path": archive_path,
+        "archive_stats": archive_stats,
+        "replay_buffer_size_mb": size_mb,
+        "replay_files": replay_files,
+        "replay_total_games": total_games,
+    }
+
 
 def step_backup(log):
     """Step 2: Backup current best model before training overwrites it."""
@@ -195,6 +232,7 @@ def step_backup(log):
     log.info("=" * 60)
 
     os.makedirs(BACKUP_DIR, exist_ok=True)
+    sync_anchor_opponent_pool(log)
 
     backed_up = False
     for src in [BEST_PTH, BEST_ONNX]:
@@ -238,58 +276,160 @@ def update_opponent_pool(iteration, log):
         log.info(f"Opponent pool pruned: {os.path.basename(stale)}")
 
 
+def sync_anchor_opponent_pool(log):
+    """Refresh the stable v2 anchor used for future self-play and trend Arenas."""
+    if not os.path.exists(SECONDARY_BASELINE_ONNX):
+        log.warning(
+            "Skip v2 anchor sync: secondary baseline not found at "
+            f"{SECONDARY_BASELINE_ONNX}"
+        )
+        return
+
+    if not os.path.exists(PRIMARY_BASELINE_ONNX):
+        log.warning(
+            "Primary 10021 baseline not found at "
+            f"{PRIMARY_BASELINE_ONNX}. Future self-play anchor pool is incomplete."
+        )
+
+    os.makedirs(OPPONENT_POOL_DIR, exist_ok=True)
+    shutil.copy2(SECONDARY_BASELINE_ONNX, SECONDARY_POOL_ANCHOR_ONNX)
+    log.info(
+        "Opponent pool anchor synced: "
+        f"{os.path.basename(SECONDARY_POOL_ANCHOR_ONNX)}"
+    )
+
+
+def resolve_training_init_pth(log):
+    """Try to recover a 10021 lineage checkpoint before falling back to v2."""
+    explicit = os.getenv("HEXTITAN_TRAIN_INIT_PTH")
+    if explicit:
+        if os.path.exists(explicit):
+            log.info(f"Training init override: {explicit}")
+            return explicit
+        log.warning(
+            "Requested HEXTITAN_TRAIN_INIT_PTH not found: "
+            f"{explicit}. Falling back to local lineage."
+        )
+
+    for candidate in RECOVERED_10021_PTH_CANDIDATES:
+        if os.path.exists(candidate):
+            log.info(f"Recovered 10021 training init checkpoint: {candidate}")
+            return candidate
+
+    log.info(
+        "No recovered 10021 .pth found locally. "
+        "Training will continue from the current RL lineage."
+    )
+    return None
+
+
+def resolve_training_init_info(log):
+    """Resolve the init checkpoint and keep a structured record for summaries."""
+    explicit = os.getenv("HEXTITAN_TRAIN_INIT_PTH")
+    if explicit:
+        if os.path.exists(explicit):
+            log.info(f"Training init override: {explicit}")
+            return {
+                "source": "explicit_override",
+                "path": explicit,
+                "used_env_var": "HEXTITAN_TRAIN_INIT_PTH",
+            }
+        log.warning(
+            "Requested HEXTITAN_TRAIN_INIT_PTH not found: "
+            f"{explicit}. Falling back to local lineage."
+        )
+        return {
+            "missing_override_path": explicit,
+            "source": "missing_explicit_override",
+            "used_env_var": "HEXTITAN_TRAIN_INIT_PTH",
+        }
+
+    for candidate in RECOVERED_10021_PTH_CANDIDATES:
+        if os.path.exists(candidate):
+            log.info(f"Recovered 10021 training init checkpoint: {candidate}")
+            return {
+                "source": "recovered_10021_lineage",
+                "path": candidate,
+            }
+
+    log.info(
+        "No recovered 10021 .pth found locally. "
+        "Training will continue from the current RL lineage."
+    )
+    return {
+        "source": "current_rl_lineage",
+        "path": None,
+    }
+
+
+def build_training_env(log):
+    """Build the environment passed into prepare/train scripts."""
+    env, _ = build_training_env_with_info(log)
+    return env
+
+
+def build_training_env_with_info(log):
+    """Build the training env plus structured init metadata."""
+    env = os.environ.copy()
+    init_info = resolve_training_init_info(log)
+    init_pth = init_info.get("path")
+    if init_pth:
+        env["HEXTITAN_TRAIN_INIT_PTH"] = init_pth
+    return env, init_info
+
+
 def step_train(log, training_python):
     """Step 3: Run data preparation then RL training."""
     log.info("=" * 60)
     log.info("STEP 3: Preparing data & training...")
     log.info("=" * 60)
+    env, init_info = build_training_env_with_info(log)
 
     # 3a: Convert JSONL -> memmap tensors
     log.info(f"Running prepare_rl_data.py with {training_python}...")
-    run_training_python(training_python, "prepare_rl_data.py", env=os.environ.copy())
+    run_training_python(log, training_python, "prepare_rl_data.py", env=env)
     log.info("Data preparation complete.")
 
     # 3b: Train the network
     log.info(f"Running train_rl.py with {training_python}...")
-    run_training_python(training_python, "train_rl.py", env=os.environ.copy())
+    run_training_python(log, training_python, "train_rl.py", env=env)
     log.info("Training complete.")
+    return {
+        "init_info": init_info,
+        "prepare_data": collect_prepare_data_summary(RL_MEMMAP_DIR),
+    }
 
 
-def evaluate_candidate_vs_best(iteration, log):
-    """
-    Call C++ Arena to evaluate Candidate (new) vs Best (old).
-    Requires a win rate > 55% to accept the Candidate.
-    """
+def run_arena_stage(
+    *,
+    archive_dir,
+    iteration,
+    label,
+    best_model,
+    candidate_model,
+    num_games,
+    accept_threshold,
+    log,
+):
+    """Run one labeled Arena stage and persist its own result record."""
     arena_exe = resolve_engine_executable("HexTitan_Arena")
-    best_model = os.path.join(BACKUP_DIR, "hextitan_v2_rl.onnx")
-    candidate_model = os.path.join(MODELS_DIR, "hextitan_v2_rl.onnx")
-    result_path = arena_result_file_path(iteration)
+    result_path = build_arena_result_path(archive_dir, iteration, label)
 
     if not os.path.exists(best_model):
-        log.info("No backup model found (first iteration). Auto-accepting candidate.")
-        result = {
-            "accepted": True,
-            "accept_threshold": ARENA_ACCEPT_THRESHOLD,
-            "arena_exe": arena_exe,
-            "best_model": best_model,
-            "candidate_model": candidate_model,
-            "cwd": PROJECT_ROOT,
-            "finished_at": None,
-            "iteration": iteration,
-            "num_games": 0,
-            "result_found": False,
-            "result_path": result_path,
-            "started_at": None,
-            "status": "AUTO_ACCEPT_NO_BACKUP",
-        }
-        write_json_atomic(result_path, result)
-        return result
+        raise FileNotFoundError(f"Arena best model not found for {label}: {best_model}")
+    if not os.path.exists(candidate_model):
+        raise FileNotFoundError(
+            f"Arena candidate model not found for {label}: {candidate_model}"
+        )
 
     log.info(f"Resolved Arena exe: {arena_exe}")
     log.info(f"Arena result file: {result_path}")
-    log.info(f"Starting Arena: Candidate vs Best ({ARENA_NUM_GAMES} games)...")
+    log.info(
+        f"Starting Arena [{label}]: "
+        f"candidate vs baseline ({num_games} games)..."
+    )
     return run_logged_arena_command(
-        [arena_exe, best_model, candidate_model, str(ARENA_NUM_GAMES)],
+        [arena_exe, best_model, candidate_model, str(num_games)],
         log=log,
         cwd=PROJECT_ROOT,
         result_path=result_path,
@@ -298,9 +438,10 @@ def evaluate_candidate_vs_best(iteration, log):
             "best_model": best_model,
             "candidate_model": candidate_model,
             "iteration": iteration,
-            "num_games": ARENA_NUM_GAMES,
+            "num_games": num_games,
+            "stage_label": label,
         },
-        accept_threshold=ARENA_ACCEPT_THRESHOLD,
+        accept_threshold=accept_threshold,
     )
 
 
@@ -310,17 +451,47 @@ def step_evaluate_and_update(iteration, log):
     log.info("STEP 4: Evaluating candidate model...")
     log.info("=" * 60)
 
-    arena_result = evaluate_candidate_vs_best(iteration, log)
-    accepted = arena_result["accepted"]
-    log.info(f"Arena status : {arena_result['status']}")
-    log.info(f"Arena record : {arena_result['result_path']}")
-    if arena_result.get("result_found"):
-        log.info(
-            "Arena summary: "
-            f"{arena_result['candidate_wins']}/{arena_result['total_games']} wins "
-            f"(win rate {arena_result['win_rate']:.4f})"
-        )
+    def log_stage_result(stage_name, result):
+        log.info(f"{stage_name} status : {result['status']}")
+        log.info(f"{stage_name} record : {result['result_path']}")
+        if result.get("result_found"):
+            log.info(
+                f"{stage_name} summary: "
+                f"{result['candidate_wins']}/{result['total_games']} wins "
+                f"(win rate {result['win_rate']:.4f})"
+            )
 
+    stage_results = evaluate_staged_candidate(
+        archive_dir=ARCHIVE_DIR,
+        iteration=iteration,
+        primary_baseline=PRIMARY_BASELINE_ONNX,
+        secondary_anchor=SECONDARY_POOL_ANCHOR_ONNX,
+        candidate_model=BEST_ONNX,
+        smoke_num_games=SMOKE_ARENA_NUM_GAMES,
+        smoke_accept_threshold=SMOKE_ARENA_ACCEPT_THRESHOLD,
+        gate_num_games=ARENA_NUM_GAMES,
+        gate_accept_threshold=ARENA_ACCEPT_THRESHOLD,
+        trend_num_games=TREND_ARENA_NUM_GAMES,
+        trend_accept_threshold=ARENA_ACCEPT_THRESHOLD,
+        log=log,
+        run_arena_stage_fn=run_arena_stage,
+        write_skipped_result_fn=write_skipped_arena_result,
+    )
+    smoke_result = stage_results["smoke_result"]
+    log_stage_result("Smoke Arena", smoke_result)
+
+    gate_result = stage_results["gate_result"]
+    if gate_result["status"] == "SKIPPED_BY_SMOKE":
+        log.warning(
+            "Smoke Arena failed to clear the 10021 gate. "
+            "Skipping the 100-game formal Arena."
+        )
+    log_stage_result("Gate Arena", gate_result)
+
+    trend_result = stage_results["trend_result"]
+    log_stage_result("Trend Arena", trend_result)
+
+    accepted = stage_results["accepted"]
     if accepted:
         log.info("ACCEPTED: New model passed evaluation. Keeping new weights.")
         update_opponent_pool(iteration, log)
@@ -335,7 +506,53 @@ def step_evaluate_and_update(iteration, log):
             else:
                 log.error(f"Rollback FAILED: backup not found for {filename}")
 
-    return accepted
+    return {
+        "accepted": accepted,
+        "gate_result": gate_result,
+        "smoke_result": smoke_result,
+        "trend_result": trend_result,
+    }
+
+
+def build_iteration_summary(
+    *,
+    iteration,
+    run_label,
+    archive_info,
+    training_info,
+    evaluation_info,
+    accepted,
+    elapsed_seconds,
+):
+    """Assemble the structured per-iteration summary payload."""
+    return {
+        "accepted": accepted,
+        "archive_name": archive_info["archive_name"],
+        "archive_path": archive_info["archive_path"],
+        "archive_stats": archive_info["archive_stats"],
+        "elapsed_minutes": round(elapsed_seconds / 60.0, 2),
+        "elapsed_seconds": round(elapsed_seconds, 2),
+        "evaluation": {
+            "smoke_result_path": evaluation_info["smoke_result"]["result_path"],
+            "gate_result_path": evaluation_info["gate_result"]["result_path"],
+            "trend_result_path": evaluation_info["trend_result"]["result_path"],
+            "smoke_status": evaluation_info["smoke_result"]["status"],
+            "gate_status": evaluation_info["gate_result"]["status"],
+            "trend_status": evaluation_info["trend_result"]["status"],
+        },
+        "final_model_state": {
+            "action": "kept_candidate" if accepted else "rolled_back_to_backup",
+            "best_onnx": BEST_ONNX,
+            "best_pth": BEST_PTH,
+        },
+        "iteration": iteration,
+        "prepare_data": training_info["prepare_data"],
+        "replay_buffer_size_mb": archive_info["replay_buffer_size_mb"],
+        "replay_files": archive_info["replay_files"],
+        "replay_total_games": archive_info["replay_total_games"],
+        "run_label": run_label,
+        "training_init": training_info["init_info"],
+    }
 
 
 # =============================================================================
@@ -358,6 +575,14 @@ def main():
         log.warning(str(exc))
     log.info(f"Replay window : last {MAX_REPLAY_FILES} iterations")
     log.info(f"Opponent pool : keep last {MAX_OPPONENT_POOL_MODELS} accepted models")
+    log.info(f"Primary baseline : {PRIMARY_BASELINE_ONNX}")
+    log.info(f"Secondary anchor : {SECONDARY_POOL_ANCHOR_ONNX}")
+    log.info(
+        "Controlled self-play recommendation: "
+        f"HEXTITAN_SP_GAMES={CONTROLLED_SELFPLAY_GAMES}, "
+        f"HEXTITAN_SP_POOL_KEEP>={CONTROLLED_SELFPLAY_POOL_KEEP}, "
+        f"HEXTITAN_SP_POOL_RATIO={CONTROLLED_SELFPLAY_POOL_RATIO:.2f}"
+    )
     log.info("")
     training_python, _ = log_training_runtime(log)
 
@@ -419,16 +644,29 @@ def main():
     log.info("=" * 60)
 
     try:
-        step_archive_and_merge(iteration, log, archive_source=archive_source)
+        run_label = "LOCAL_REBUILD" if archive_iteration is not None else "STANDARD"
+        archive_info = step_archive_and_merge(iteration, log, archive_source=archive_source)
         step_backup(log)
-        step_train(log, training_python)
-        accepted = step_evaluate_and_update(iteration, log)
+        training_info = step_train(log, training_python)
+        evaluation_info = step_evaluate_and_update(iteration, log)
+        accepted = evaluation_info["accepted"]
 
         elapsed = time.time() - iter_start
+        summary_payload = build_iteration_summary(
+            iteration=iteration,
+            run_label=run_label,
+            archive_info=archive_info,
+            training_info=training_info,
+            evaluation_info=evaluation_info,
+            accepted=accepted,
+            elapsed_seconds=elapsed,
+        )
+        summary_path = write_iteration_summary(ARCHIVE_DIR, iteration, summary_payload)
         log.info("")
         log.info(f"Iteration {iteration} complete in {elapsed / 60:.1f} minutes")
         if archive_iteration is not None:
             log.info(f"Local rebuild iteration: {iteration}")
+        log.info(f"Iteration summary: {summary_path}")
         log.info(
             f"Result: {'ACCEPTED - new model is now best' if accepted else 'REJECTED - rolled back to previous best'}"
         )
@@ -443,6 +681,23 @@ def main():
 
     except Exception as e:
         log.error(f"Iteration {iteration} FAILED: {e}", exc_info=True)
+        run_label = "LOCAL_REBUILD" if archive_iteration is not None else "STANDARD"
+        failure_summary = {
+            "accepted": False,
+            "error": str(e),
+            "final_model_state": {
+                "action": "iteration_failed",
+                "best_onnx": BEST_ONNX,
+                "best_pth": BEST_PTH,
+            },
+            "iteration": iteration,
+            "run_label": run_label,
+            "status": "FAILED",
+        }
+        if isinstance(e, TrainingScriptError):
+            failure_summary.update(e.to_summary_dict())
+        summary_path = write_iteration_summary(ARCHIVE_DIR, iteration, failure_summary)
+        log.info(f"Failure summary: {summary_path}")
         sys.exit(1)
 
 

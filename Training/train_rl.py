@@ -106,6 +106,32 @@ class Config:
     VALUE_WEIGHT: float = 1.0
 
 
+def resolve_initial_checkpoint_path(
+    config: Config,
+    *,
+    exists_fn=os.path.exists,
+) -> Optional[str]:
+    """Resolve the training init checkpoint with an explicit override first."""
+    explicit_init = os.getenv("HEXTITAN_TRAIN_INIT_PTH")
+    if explicit_init:
+        if exists_fn(explicit_init):
+            return explicit_init
+        print(
+            "[RL-Init] Requested explicit init checkpoint not found: "
+            f"{explicit_init}. Falling back to default lineage."
+        )
+
+    rl_model_path = os.path.join(config.MODEL_DIR, "best_model_rl.pth")
+    if exists_fn(rl_model_path):
+        return rl_model_path
+
+    sl_model_path = os.path.join(config.MODEL_DIR, "best_model.pth")
+    if exists_fn(sl_model_path):
+        return sl_model_path
+
+    return None
+
+
 # =============================================================================
 # Dataset
 # =============================================================================
@@ -433,27 +459,36 @@ def main() -> None:
         board_size=config.BOARD_SIZE,
     ).to(device)
 
-    # ===== 修复：优先继承 RL 成果，退而继承 SL 成果 =====
+    # ===== 修复：优先显式入口，再继承 RL 成果，退而继承 SL 成果 =====
+    explicit_init = os.getenv("HEXTITAN_TRAIN_INIT_PTH")
     rl_model_path = os.path.join(config.MODEL_DIR, "best_model_rl.pth")
     sl_model_path = os.path.join(config.MODEL_DIR, "best_model.pth")
-    
-    if os.path.exists(rl_model_path):
-        pretrained_path = rl_model_path
-        print(f"[RL-Init] Found existing RL model! Inheriting weights from {pretrained_path}")
-    elif os.path.exists(sl_model_path):
-        pretrained_path = sl_model_path
-        print(f"[RL-Init] No RL model found. Starting from SL baseline: {pretrained_path}")
-    else:
-        pretrained_path = None
-        print(f"[WARNING] No pre-trained models found. Starting from scratch (random weights)!")
+    pretrained_path = resolve_initial_checkpoint_path(config)
 
     if pretrained_path:
+        if explicit_init and pretrained_path == explicit_init:
+            print(
+                "[RL-Init] Using explicit init checkpoint from "
+                f"HEXTITAN_TRAIN_INIT_PTH: {pretrained_path}"
+            )
+        elif pretrained_path == rl_model_path:
+            print(
+                "[RL-Init] Found existing RL model! "
+                f"Inheriting weights from {pretrained_path}"
+            )
+        elif pretrained_path == sl_model_path:
+            print(
+                "[RL-Init] No RL model found. "
+                f"Starting from SL baseline: {pretrained_path}"
+            )
         checkpoint = torch.load(pretrained_path, map_location=device)
         if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
             model.load_state_dict(checkpoint['model_state_dict'])
         else:
             model.load_state_dict(checkpoint)
         print(f"[RL-Init] Weights loaded successfully.")
+    else:
+        print(f"[WARNING] No pre-trained models found. Starting from scratch (random weights)!")
     # =================================================
 
     print(f"Model parameters: {count_parameters(model):,}")

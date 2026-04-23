@@ -7,6 +7,8 @@ import os
 import re
 import subprocess
 import textwrap
+from collections import Counter
+from collections import deque
 from datetime import datetime, timezone
 
 
@@ -19,6 +21,50 @@ ARENA_RESULT_PATTERN = re.compile(
     r"\[ARENA_RESULT\]\s+CandidateWins:\s*(?P<candidate_wins>\d+)\s+"
     r"TotalGames:\s*(?P<total_games>\d+)\s+WinRate:\s*(?P<win_rate>\d+(?:\.\d+)?)"
 )
+
+
+class TrainingScriptError(RuntimeError):
+    """Structured failure raised when a training subprocess exits unsuccessfully."""
+
+    def __init__(
+        self,
+        *,
+        script_name: str,
+        exit_code: int | None,
+        python_exe: str,
+        cwd: str,
+        last_output_lines: list[str],
+        error: str | None = None,
+    ) -> None:
+        self.script_name = script_name
+        self.exit_code = exit_code
+        self.python_exe = python_exe
+        self.cwd = cwd
+        self.last_output_lines = list(last_output_lines)
+        self.error = error
+
+        detail = f"Training script failed: {os.path.basename(script_name)}"
+        if exit_code is not None:
+            detail += f" exited with code {exit_code}"
+        if error:
+            detail += f" ({error})"
+        super().__init__(detail)
+
+    @property
+    def failed_step(self) -> str:
+        """Return a stable failure step name derived from the script filename."""
+        return os.path.splitext(os.path.basename(self.script_name))[0]
+
+    def to_summary_dict(self) -> dict:
+        """Convert the failure into a structured summary payload fragment."""
+        return {
+            "cwd": self.cwd,
+            "exit_code": self.exit_code,
+            "failed_step": self.failed_step,
+            "last_output_lines": self.last_output_lines,
+            "python_exe": self.python_exe,
+            "script_name": self.script_name,
+        }
 
 
 def resolve_training_python() -> str:
@@ -108,18 +154,61 @@ def log_training_runtime(log) -> tuple[str, dict]:
 
 
 def run_training_python(
+    log,
     python_exe: str,
     script_name: str,
     *,
     env: dict | None = None,
 ) -> None:
-    """Run a Training/*.py script with the locked GPU interpreter."""
-    subprocess.run(
-        [python_exe, script_name],
-        check=True,
-        cwd=TRAINING_DIR,
-        env=env,
-    )
+    """Run a Training/*.py script with captured output and structured failures."""
+    command = [python_exe, script_name]
+    display_name = os.path.basename(script_name)
+    last_output_lines = deque(maxlen=50)
+
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=TRAINING_DIR,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+    except Exception as exc:
+        raise TrainingScriptError(
+            script_name=script_name,
+            exit_code=None,
+            python_exe=python_exe,
+            cwd=TRAINING_DIR,
+            last_output_lines=[],
+            error=repr(exc),
+        ) from exc
+
+    try:
+        assert process.stdout is not None
+        for raw_line in process.stdout:
+            line = raw_line.rstrip()
+            if not line:
+                continue
+            last_output_lines.append(line)
+            log.info(f"[{display_name}] {line}")
+        process.stdout.close()
+        exit_code = process.wait()
+    except Exception:
+        process.kill()
+        raise
+
+    if exit_code != 0:
+        raise TrainingScriptError(
+            script_name=script_name,
+            exit_code=exit_code,
+            python_exe=python_exe,
+            cwd=TRAINING_DIR,
+            last_output_lines=list(last_output_lines),
+        )
 
 
 def utc_timestamp() -> str:
@@ -138,6 +227,135 @@ def write_json_atomic(path: str, payload: dict) -> None:
         json.dump(payload, handle, indent=2, sort_keys=True)
         handle.write("\n")
     os.replace(temp_path, path)
+
+
+def build_arena_result_path(
+    archive_dir: str,
+    iteration: int,
+    label: str | None = None,
+) -> str:
+    """Build a stable Arena result record path, optionally tagged by stage."""
+    suffix = ""
+    if label:
+        safe_label = re.sub(r"[^A-Za-z0-9_.-]+", "_", label.strip())
+        if safe_label:
+            suffix = f"_{safe_label}"
+    return os.path.join(archive_dir, f"arena_result_iter_{iteration}{suffix}.json")
+
+
+def build_iteration_summary_path(archive_dir: str, iteration: int) -> str:
+    """Build the stable per-iteration summary record path."""
+    return os.path.join(archive_dir, f"iteration_summary_iter_{iteration}.json")
+
+
+def write_iteration_summary(
+    archive_dir: str,
+    iteration: int,
+    payload: dict,
+) -> str:
+    """Persist one iteration summary and return its final path."""
+    result_path = build_iteration_summary_path(archive_dir, iteration)
+    write_json_atomic(result_path, payload)
+    return result_path
+
+
+def write_skipped_arena_result(
+    result_path: str,
+    *,
+    iteration: int,
+    stage_label: str,
+    num_games: int,
+    accept_threshold: float,
+    best_model: str,
+    candidate_model: str,
+    skip_reason: str,
+    metadata: dict | None = None,
+) -> dict:
+    """Persist a structured Arena skip record for stages blocked by policy."""
+    timestamp = utc_timestamp()
+    result = {
+        "accepted": False,
+        "accept_threshold": accept_threshold,
+        "best_model": best_model,
+        "candidate_model": candidate_model,
+        "candidate_wins": None,
+        "finished_at": timestamp,
+        "iteration": iteration,
+        "num_games": num_games,
+        "result_found": False,
+        "result_path": result_path,
+        "skip_reason": skip_reason,
+        "stage_label": stage_label,
+        "started_at": timestamp,
+        "status": "SKIPPED_BY_SMOKE",
+        "total_games": num_games,
+        "win_rate": None,
+    }
+    if metadata:
+        result.update(metadata)
+
+    write_json_atomic(result_path, result)
+    return result
+
+
+def collect_selfplay_stats(jsonl_path: str) -> dict:
+    """Summarize one archived self-play JSONL for later iteration reports."""
+    stats = {
+        "archive_path": jsonl_path,
+        "exists": os.path.exists(jsonl_path),
+        "mode_counts": {},
+        "pool_hit_counts": {},
+        "size_mb": 0.0,
+        "total_games": 0,
+    }
+    if not stats["exists"]:
+        return stats
+
+    stats["size_mb"] = os.path.getsize(jsonl_path) / (1024 * 1024)
+    mode_counts: Counter[str] = Counter()
+    pool_hit_counts: Counter[str] = Counter()
+
+    with open(jsonl_path, "r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line:
+                continue
+
+            game = json.loads(line)
+            stats["total_games"] += 1
+            mode = game.get("game_mode") or game.get("mode") or "unknown"
+            mode_counts[mode] += 1
+
+            for key in ("red_model", "blue_model", "opponent_model"):
+                model_name = game.get(key)
+                if isinstance(model_name, str) and model_name.startswith("pool_"):
+                    pool_hit_counts[model_name] += 1
+
+    stats["mode_counts"] = dict(sorted(mode_counts.items()))
+    stats["pool_hit_counts"] = dict(sorted(pool_hit_counts.items()))
+    return stats
+
+
+def collect_prepare_data_summary(output_dir: str) -> dict:
+    """Inspect prepare_rl_data output files and summarize the memmap payload."""
+    summary = {
+        "meta_path": os.path.join(output_dir, "meta.npz"),
+        "n_samples": None,
+        "output_dir": output_dir,
+        "pi_path": os.path.join(output_dir, "pi.dat"),
+        "v_path": os.path.join(output_dir, "v.dat"),
+        "x_path": os.path.join(output_dir, "x.dat"),
+    }
+
+    meta_path = summary["meta_path"]
+    if not os.path.exists(meta_path):
+        return summary
+
+    import numpy as np
+
+    with np.load(meta_path) as meta:
+        summary["n_samples"] = int(meta["n_samples"])
+    return summary
 
 
 def parse_arena_result_line(line: str) -> dict | None:
@@ -247,6 +465,127 @@ def run_logged_arena_command(
 
     write_json_atomic(result_path, result)
     return result
+
+
+def run_arena_stage(
+    *,
+    archive_dir: str,
+    iteration: int,
+    label: str,
+    best_model: str,
+    candidate_model: str,
+    num_games: int,
+    accept_threshold: float,
+    log,
+    arena_exe: str | None = None,
+) -> dict:
+    """Run one labeled Arena stage and persist its stage-specific record."""
+    if arena_exe is None:
+        arena_exe = resolve_engine_executable("HexTitan_Arena")
+
+    result_path = build_arena_result_path(archive_dir, iteration, label)
+
+    if not os.path.exists(best_model):
+        raise FileNotFoundError(f"Arena best model not found for {label}: {best_model}")
+    if not os.path.exists(candidate_model):
+        raise FileNotFoundError(
+            f"Arena candidate model not found for {label}: {candidate_model}"
+        )
+
+    log.info(f"Resolved Arena exe: {arena_exe}")
+    log.info(f"Arena result file: {result_path}")
+    log.info(
+        f"Starting Arena [{label}]: "
+        f"candidate vs baseline ({num_games} games)..."
+    )
+    return run_logged_arena_command(
+        [arena_exe, best_model, candidate_model, str(num_games)],
+        log=log,
+        cwd=PROJECT_ROOT,
+        result_path=result_path,
+        metadata={
+            "arena_exe": arena_exe,
+            "best_model": best_model,
+            "candidate_model": candidate_model,
+            "iteration": iteration,
+            "num_games": num_games,
+            "stage_label": label,
+        },
+        accept_threshold=accept_threshold,
+    )
+
+
+def evaluate_staged_candidate(
+    *,
+    archive_dir: str,
+    iteration: int,
+    primary_baseline: str,
+    secondary_anchor: str,
+    candidate_model: str,
+    smoke_num_games: int,
+    smoke_accept_threshold: float,
+    gate_num_games: int,
+    gate_accept_threshold: float,
+    trend_num_games: int,
+    trend_accept_threshold: float,
+    log,
+    run_arena_stage_fn=run_arena_stage,
+    write_skipped_result_fn=write_skipped_arena_result,
+) -> dict:
+    """Run the shared smoke/gate/trend Arena sequence for one candidate."""
+    smoke_result = run_arena_stage_fn(
+        archive_dir=archive_dir,
+        iteration=iteration,
+        label="smoke_10021",
+        best_model=primary_baseline,
+        candidate_model=candidate_model,
+        num_games=smoke_num_games,
+        accept_threshold=smoke_accept_threshold,
+        log=log,
+    )
+
+    if smoke_result["accepted"]:
+        gate_result = run_arena_stage_fn(
+            archive_dir=archive_dir,
+            iteration=iteration,
+            label="gate_10021",
+            best_model=primary_baseline,
+            candidate_model=candidate_model,
+            num_games=gate_num_games,
+            accept_threshold=gate_accept_threshold,
+            log=log,
+        )
+        accepted = gate_result["accepted"]
+    else:
+        gate_result = write_skipped_result_fn(
+            build_arena_result_path(archive_dir, iteration, "gate_10021"),
+            iteration=iteration,
+            stage_label="gate_10021",
+            num_games=gate_num_games,
+            accept_threshold=gate_accept_threshold,
+            best_model=primary_baseline,
+            candidate_model=candidate_model,
+            skip_reason="smoke_10021_below_threshold",
+        )
+        accepted = False
+
+    trend_result = run_arena_stage_fn(
+        archive_dir=archive_dir,
+        iteration=iteration,
+        label="trend_v2",
+        best_model=secondary_anchor,
+        candidate_model=candidate_model,
+        num_games=trend_num_games,
+        accept_threshold=trend_accept_threshold,
+        log=log,
+    )
+
+    return {
+        "accepted": accepted,
+        "gate_result": gate_result,
+        "smoke_result": smoke_result,
+        "trend_result": trend_result,
+    }
 
 
 def resolve_engine_executable(executable_name: str) -> str:
