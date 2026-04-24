@@ -11,14 +11,16 @@ Arena gatekeeper: backs up the current best model before each training run
 and rolls back if the candidate fails evaluation.
 """
 
-import os
-import sys
-import glob
-import shutil
-import logging
-import time
-import subprocess
 import argparse
+import glob
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
 
 from trainer_runtime import (
     PROJECT_ROOT,
@@ -29,10 +31,8 @@ from trainer_runtime import (
     evaluate_staged_candidate,
     log_training_runtime,
     resolve_engine_executable,
-    run_logged_arena_command,
     run_training_python,
     write_iteration_summary,
-    write_json_atomic,
 )
 
 # =============================================================================
@@ -41,9 +41,11 @@ from trainer_runtime import (
 SELFPLAY_OUTPUT = os.path.join(PROJECT_ROOT, "selfplay_data.jsonl")
 
 ARCHIVE_DIR = os.path.join(TRAINING_DIR, "archive")
+FAILED_ARCHIVE_DIR = os.path.join(ARCHIVE_DIR, "failed")
 MODELS_DIR = os.path.join(TRAINING_DIR, "models")
 BACKUP_DIR = os.path.join(MODELS_DIR, "backup")
 OPPONENT_POOL_DIR = os.path.join(MODELS_DIR, "opponent_pool")
+LOCK_FILE = os.path.join(TRAINING_DIR, "auto_trainer.lock")
 
 BEST_PTH = os.path.join(MODELS_DIR, "best_model_rl.pth")
 BEST_ONNX = os.path.join(MODELS_DIR, "hextitan_v2_rl.onnx")
@@ -53,7 +55,6 @@ SECONDARY_POOL_ANCHOR_ONNX = os.path.join(OPPONENT_POOL_DIR, "anchor_v2_rl.onnx"
 
 MAX_REPLAY_FILES = 20
 MAX_OPPONENT_POOL_MODELS = 12
-RETRY_WAIT_SECONDS = 60
 SMOKE_ARENA_NUM_GAMES = 20
 SMOKE_ARENA_ACCEPT_THRESHOLD = 0.65
 ARENA_NUM_GAMES = 100
@@ -102,12 +103,160 @@ def list_archived_files():
 
 
 # =============================================================================
+# Runtime Guards
+# =============================================================================
+def read_lock_payload(lock_path):
+    """Best-effort parse of the lock metadata."""
+    try:
+        with open(lock_path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def is_process_running(pid):
+    """Return whether the given pid is still alive."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+
+    if pid <= 0:
+        return False
+
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+class AutoTrainerLock:
+    """Minimal single-instance lock backed by a small JSON file."""
+
+    def __init__(self, lock_path=None, *, pid_is_running_fn=is_process_running):
+        self.lock_path = lock_path or LOCK_FILE
+        self.pid_is_running_fn = pid_is_running_fn
+        self.payload = None
+
+    def acquire(self):
+        """Claim the lock, cleaning up stale owners when needed."""
+        os.makedirs(os.path.dirname(self.lock_path), exist_ok=True)
+
+        while True:
+            try:
+                fd = os.open(
+                    self.lock_path,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                )
+            except FileExistsError:
+                payload = read_lock_payload(self.lock_path)
+                active_pid = payload.get("pid")
+                if self.pid_is_running_fn(active_pid):
+                    raise RuntimeError(
+                        f"auto_trainer is already running with PID {active_pid}."
+                    )
+                try:
+                    os.remove(self.lock_path)
+                except FileNotFoundError:
+                    pass
+                continue
+
+            self.payload = {
+                "pid": os.getpid(),
+                "created_at": int(time.time()),
+            }
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(self.payload, handle)
+                handle.write("\n")
+            return self.payload
+
+    def release(self):
+        """Release the lock if we still own it."""
+        if self.payload is None:
+            return
+
+        payload = read_lock_payload(self.lock_path)
+        owner_pid = payload.get("pid")
+        if owner_pid not in (None, self.payload.get("pid")):
+            return
+
+        try:
+            os.remove(self.lock_path)
+        except FileNotFoundError:
+            pass
+        finally:
+            self.payload = None
+
+
+def ensure_writable_directory(path):
+    """Fail fast if a required directory cannot be created or written."""
+    os.makedirs(path, exist_ok=True)
+    fd, probe_path = tempfile.mkstemp(prefix=".write_probe_", dir=path)
+    os.close(fd)
+    os.remove(probe_path)
+
+
+def validate_startup_requirements(log):
+    """Resolve required binaries and verify the local long-run prerequisites."""
+    selfplay_exe = resolve_engine_executable("HexTitan_SelfPlay")
+    arena_exe = resolve_engine_executable("HexTitan_Arena")
+
+    required_files = [
+        ("Primary baseline", PRIMARY_BASELINE_ONNX),
+        ("Secondary anchor", SECONDARY_POOL_ANCHOR_ONNX),
+    ]
+    for label, path in required_files:
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"{label} not found: {path}")
+
+    for directory in [ARCHIVE_DIR, BACKUP_DIR, OPPONENT_POOL_DIR]:
+        ensure_writable_directory(directory)
+
+    training_python, training_info = log_training_runtime(log)
+    log.info(f"SelfPlay exe  : {selfplay_exe}")
+    log.info(f"Arena exe     : {arena_exe}")
+    return {
+        "arena_exe": arena_exe,
+        "selfplay_exe": selfplay_exe,
+        "training_info": training_info,
+        "training_python": training_python,
+    }
+
+
+def quarantine_failed_archive(archive_info, log):
+    """Move a failed iteration's archived data out of the replay window."""
+    if not archive_info:
+        return None
+
+    archive_path = archive_info.get("archive_path")
+    if not archive_path or not os.path.exists(archive_path):
+        return None
+
+    os.makedirs(FAILED_ARCHIVE_DIR, exist_ok=True)
+    quarantined_path = os.path.join(
+        FAILED_ARCHIVE_DIR,
+        os.path.basename(archive_path),
+    )
+    if os.path.exists(quarantined_path):
+        os.remove(quarantined_path)
+
+    shutil.move(archive_path, quarantined_path)
+    log.warning(f"Quarantined failed archive: {quarantined_path}")
+    return quarantined_path
+
+
+# =============================================================================
 # Logging
 # =============================================================================
 def setup_logging():
     """Configure dual logging to stdout and auto_trainer.log."""
     logger = logging.getLogger("AutoTrainer")
     logger.setLevel(logging.DEBUG)
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        handler.close()
 
     formatter = logging.Formatter(
         "[%(asctime)s] [%(levelname)s] %(message)s",
@@ -472,107 +621,131 @@ def build_iteration_summary(
 def main(argv=None):
     args = parse_args(argv)
     log = setup_logging()
+    lock = AutoTrainerLock()
 
-    log.info("#" * 60)
-    log.info("#  HexTitan Continuous RL Trainer")
-    log.info("#  Generate -> Archive -> Backup -> Train -> Evaluate")
-    log.info("#" * 60)
-    log.info(f"Project root  : {PROJECT_ROOT}")
-    log.info(f"Training dir  : {TRAINING_DIR}")
     try:
-        log.info(
-            f"SelfPlay exe  : {resolve_engine_executable('HexTitan_SelfPlay')}"
-        )
-    except FileNotFoundError as exc:
-        log.warning(str(exc))
-    log.info(f"Replay window : last {MAX_REPLAY_FILES} iterations")
-    log.info(f"Opponent pool : keep last {MAX_OPPONENT_POOL_MODELS} accepted models")
-    log.info(f"Primary baseline : {PRIMARY_BASELINE_ONNX}")
-    log.info(f"Secondary anchor : {SECONDARY_POOL_ANCHOR_ONNX}")
-    log.info("")
-    training_python, _ = log_training_runtime(log)
+        lock.acquire()
+    except RuntimeError as exc:
+        log.error(str(exc))
+        return 1
 
-    # Determine starting iteration from existing archives
-    os.makedirs(ARCHIVE_DIR, exist_ok=True)
-    existing = list_archived_files()
-    if existing:
-        last_iter = max(archive_iteration_from_path(f) for f in existing)
-        iteration = last_iter + 1
-        log.info(f"Resuming from iteration {iteration} ({len(existing)} archives found)")
-    else:
-        iteration = 1
-        log.info("Starting fresh (no existing archives)")
-
-    accepted_count = 0
-    rejected_count = 0
-
-    completed_iterations = 0
-
-    while True:
-        iter_start = time.time()
+    try:
+        log.info("#" * 60)
+        log.info("#  HexTitan Continuous RL Trainer")
+        log.info("#  Generate -> Archive -> Backup -> Train -> Evaluate")
+        log.info("#" * 60)
+        log.info(f"Project root  : {PROJECT_ROOT}")
+        log.info(f"Training dir  : {TRAINING_DIR}")
+        log.info(f"Replay window : last {MAX_REPLAY_FILES} iterations")
+        log.info(f"Opponent pool : keep last {MAX_OPPONENT_POOL_MODELS} accepted models")
+        log.info(f"Primary baseline : {PRIMARY_BASELINE_ONNX}")
+        log.info(f"Secondary anchor : {SECONDARY_POOL_ANCHOR_ONNX}")
         log.info("")
-        log.info("=" * 60)
-        log.info(f"  ITERATION {iteration}")
-        log.info("=" * 60)
 
         try:
-            step_generate(log)
-            archive_info = step_archive_and_merge(iteration, log)
-            step_backup(log)
-            training_info = step_train(log, training_python)
+            startup_info = validate_startup_requirements(log)
+        except Exception as exc:
+            log.error(f"Startup validation FAILED: {exc}", exc_info=True)
+            return 1
+        training_python = startup_info["training_python"]
 
-            evaluation_info = step_evaluate_and_update(iteration, log)
-            accepted = evaluation_info["accepted"]
-            if accepted:
-                accepted_count += 1
-            else:
-                rejected_count += 1
-
-            elapsed = time.time() - iter_start
-            summary_payload = build_iteration_summary(
-                iteration=iteration,
-                archive_info=archive_info,
-                training_info=training_info,
-                evaluation_info=evaluation_info,
-                accepted=accepted,
-                elapsed_seconds=elapsed,
-            )
-            summary_path = write_iteration_summary(ARCHIVE_DIR, iteration, summary_payload)
-            log.info("")
-            log.info(f"Iteration {iteration} complete in {elapsed / 60:.1f} minutes")
-            log.info(f"Iteration summary: {summary_path}")
+        # Determine starting iteration from existing archives
+        os.makedirs(ARCHIVE_DIR, exist_ok=True)
+        existing = list_archived_files()
+        if existing:
+            last_iter = max(archive_iteration_from_path(f) for f in existing)
+            iteration = last_iter + 1
             log.info(
-                f"Lifetime stats: {accepted_count} accepted, "
-                f"{rejected_count} rejected"
+                f"Resuming from iteration {iteration} ({len(existing)} archives found)"
             )
+        else:
+            iteration = 1
+            log.info("Starting fresh (no existing archives)")
 
-            completed_iterations += 1
-            iteration += 1
-            if args.max_iterations is not None and completed_iterations >= args.max_iterations:
-                return 0
+        accepted_count = 0
+        rejected_count = 0
 
-        except Exception as e:
-            log.error(f"Iteration {iteration} FAILED: {e}", exc_info=True)
-            failure_summary = {
-                "accepted": False,
-                "error": str(e),
-                "final_model_state": {
-                    "action": "iteration_failed",
-                    "best_onnx": BEST_ONNX,
-                    "best_pth": BEST_PTH,
-                },
-                "iteration": iteration,
-                "run_label": "STANDARD",
-                "status": "FAILED",
-            }
-            if isinstance(e, TrainingScriptError):
-                failure_summary.update(e.to_summary_dict())
-            summary_path = write_iteration_summary(ARCHIVE_DIR, iteration, failure_summary)
-            log.info(f"Failure summary: {summary_path}")
-            if args.max_iterations is not None:
+        completed_iterations = 0
+
+        while True:
+            iter_start = time.time()
+            archive_info = None
+            log.info("")
+            log.info("=" * 60)
+            log.info(f"  ITERATION {iteration}")
+            log.info("=" * 60)
+
+            try:
+                step_generate(log)
+                archive_info = step_archive_and_merge(iteration, log)
+                step_backup(log)
+                training_info = step_train(log, training_python)
+
+                evaluation_info = step_evaluate_and_update(iteration, log)
+                accepted = evaluation_info["accepted"]
+                if accepted:
+                    accepted_count += 1
+                else:
+                    rejected_count += 1
+
+                elapsed = time.time() - iter_start
+                summary_payload = build_iteration_summary(
+                    iteration=iteration,
+                    archive_info=archive_info,
+                    training_info=training_info,
+                    evaluation_info=evaluation_info,
+                    accepted=accepted,
+                    elapsed_seconds=elapsed,
+                )
+                summary_path = write_iteration_summary(
+                    ARCHIVE_DIR,
+                    iteration,
+                    summary_payload,
+                )
+                log.info("")
+                log.info(f"Iteration {iteration} complete in {elapsed / 60:.1f} minutes")
+                log.info(f"Iteration summary: {summary_path}")
+                log.info(
+                    f"Lifetime stats: {accepted_count} accepted, "
+                    f"{rejected_count} rejected"
+                )
+
+                completed_iterations += 1
+                iteration += 1
+                if (
+                    args.max_iterations is not None
+                    and completed_iterations >= args.max_iterations
+                ):
+                    return 0
+
+            except Exception as e:
+                log.error(f"Iteration {iteration} FAILED: {e}", exc_info=True)
+                failure_summary = {
+                    "accepted": False,
+                    "error": str(e),
+                    "final_model_state": {
+                        "action": "iteration_failed",
+                        "best_onnx": BEST_ONNX,
+                        "best_pth": BEST_PTH,
+                    },
+                    "iteration": iteration,
+                    "run_label": "STANDARD",
+                    "status": "FAILED",
+                }
+                if isinstance(e, TrainingScriptError):
+                    failure_summary.update(e.to_summary_dict())
+                quarantined_path = quarantine_failed_archive(archive_info, log)
+                if quarantined_path:
+                    failure_summary["quarantined_archive_path"] = quarantined_path
+                summary_path = write_iteration_summary(
+                    ARCHIVE_DIR,
+                    iteration,
+                    failure_summary,
+                )
+                log.info(f"Failure summary: {summary_path}")
                 return 1
-            log.info(f"Retrying in {RETRY_WAIT_SECONDS} seconds...")
-            time.sleep(RETRY_WAIT_SECONDS)
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":
