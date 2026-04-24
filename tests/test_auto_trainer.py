@@ -34,6 +34,11 @@ class AutoTrainerTests(unittest.TestCase):
         self.addCleanup(handler.close)
         return logger, stream
 
+    def make_lock(self):
+        lock = mock.Mock()
+        lock.acquire.return_value = {"pid": 1234}
+        return lock
+
     def test_main_bounded_mode_stops_after_requested_iterations(self):
         logger, _ = self.make_logger()
         archive_dir = Path(self.tempdir.name) / "archive"
@@ -41,9 +46,13 @@ class AutoTrainerTests(unittest.TestCase):
 
         with (
             mock.patch.object(auto_trainer, "setup_logging", return_value=logger),
-            mock.patch.object(auto_trainer, "log_training_runtime", return_value=("python.exe", {})),
-            mock.patch.object(auto_trainer, "resolve_engine_executable", return_value="selfplay.exe"),
+            mock.patch.object(
+                auto_trainer,
+                "validate_startup_requirements",
+                return_value={"training_python": "python.exe"},
+            ),
             mock.patch.object(auto_trainer, "ARCHIVE_DIR", str(archive_dir)),
+            mock.patch.object(auto_trainer, "AutoTrainerLock", return_value=self.make_lock()),
             mock.patch.object(auto_trainer, "step_generate") as step_generate,
             mock.patch.object(
                 auto_trainer,
@@ -95,9 +104,13 @@ class AutoTrainerTests(unittest.TestCase):
 
         with (
             mock.patch.object(auto_trainer, "setup_logging", return_value=logger),
-            mock.patch.object(auto_trainer, "log_training_runtime", return_value=("python.exe", {})),
-            mock.patch.object(auto_trainer, "resolve_engine_executable", return_value="selfplay.exe"),
+            mock.patch.object(
+                auto_trainer,
+                "validate_startup_requirements",
+                return_value={"training_python": "python.exe"},
+            ),
             mock.patch.object(auto_trainer, "ARCHIVE_DIR", str(archive_dir)),
+            mock.patch.object(auto_trainer, "AutoTrainerLock", return_value=self.make_lock()),
             mock.patch.object(auto_trainer, "step_generate", side_effect=RuntimeError("boom")),
             mock.patch.object(auto_trainer.time, "sleep") as sleep_mock,
         ):
@@ -146,9 +159,13 @@ class AutoTrainerTests(unittest.TestCase):
 
         with (
             mock.patch.object(auto_trainer, "setup_logging", return_value=logger),
-            mock.patch.object(auto_trainer, "log_training_runtime", return_value=("python.exe", {})),
-            mock.patch.object(auto_trainer, "resolve_engine_executable", return_value="selfplay.exe"),
+            mock.patch.object(
+                auto_trainer,
+                "validate_startup_requirements",
+                return_value={"training_python": "python.exe"},
+            ),
             mock.patch.object(auto_trainer, "ARCHIVE_DIR", str(archive_dir)),
+            mock.patch.object(auto_trainer, "AutoTrainerLock", return_value=self.make_lock()),
             mock.patch.object(auto_trainer, "step_generate"),
             mock.patch.object(
                 auto_trainer,
@@ -175,3 +192,201 @@ class AutoTrainerTests(unittest.TestCase):
         self.assertEqual(summary["script_name"], "prepare_rl_data.py")
         self.assertEqual(summary["exit_code"], 120)
         self.assertEqual(summary["last_output_lines"], ["line 1", "line 2"])
+
+    def test_main_default_mode_exits_nonzero_without_retry_on_training_failure(self):
+        logger, _ = self.make_logger()
+        archive_dir = Path(self.tempdir.name) / "archive"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+
+        with (
+            mock.patch.object(auto_trainer, "setup_logging", return_value=logger),
+            mock.patch.object(
+                auto_trainer,
+                "validate_startup_requirements",
+                return_value={"training_python": "python.exe"},
+            ),
+            mock.patch.object(auto_trainer, "ARCHIVE_DIR", str(archive_dir)),
+            mock.patch.object(auto_trainer, "AutoTrainerLock", return_value=self.make_lock()),
+            mock.patch.object(auto_trainer, "step_generate"),
+            mock.patch.object(
+                auto_trainer,
+                "step_archive_and_merge",
+                return_value={
+                    "archive_name": "data_iter_10025.jsonl",
+                    "archive_path": str(archive_dir / "data_iter_10025.jsonl"),
+                    "archive_stats": {"mode_counts": {"mirror": 1}, "pool_hit_counts": {}, "total_games": 1},
+                    "replay_buffer_size_mb": 1.0,
+                    "replay_files": ["data_iter_10025.jsonl"],
+                    "replay_total_games": 1,
+                },
+            ),
+            mock.patch.object(auto_trainer, "step_backup"),
+            mock.patch.object(auto_trainer, "step_train", side_effect=RuntimeError("boom")),
+            mock.patch.object(
+                auto_trainer.time,
+                "sleep",
+                side_effect=AssertionError("retry sleep should not happen"),
+            ),
+        ):
+            exit_code = auto_trainer.main([])
+
+        self.assertEqual(exit_code, 1)
+
+    def test_main_returns_nonzero_when_startup_validation_fails(self):
+        logger, _ = self.make_logger()
+
+        with (
+            mock.patch.object(auto_trainer, "setup_logging", return_value=logger),
+            mock.patch.object(auto_trainer, "AutoTrainerLock", return_value=self.make_lock()),
+            mock.patch.object(
+                auto_trainer,
+                "validate_startup_requirements",
+                side_effect=FileNotFoundError("Arena exe missing"),
+            ),
+        ):
+            exit_code = auto_trainer.main([])
+
+        self.assertEqual(exit_code, 1)
+
+    def test_quarantine_failed_archive_moves_iteration_out_of_main_archive_pool(self):
+        logger, _ = self.make_logger()
+        archive_dir = Path(self.tempdir.name) / "archive"
+        failed_dir = archive_dir / "failed"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        archived = archive_dir / "data_iter_10025.jsonl"
+        archived.write_text('{"game_id": 1}\n', encoding="utf-8")
+
+        with mock.patch.object(auto_trainer, "FAILED_ARCHIVE_DIR", str(failed_dir)):
+            quarantined = auto_trainer.quarantine_failed_archive(
+                {"archive_path": str(archived)},
+                logger,
+            )
+
+        self.assertEqual(
+            quarantined,
+            str(failed_dir / "data_iter_10025.jsonl"),
+        )
+        self.assertFalse(archived.exists())
+        self.assertTrue((failed_dir / "data_iter_10025.jsonl").exists())
+
+    def test_validate_startup_requirements_requires_primary_baseline(self):
+        logger, _ = self.make_logger()
+        archive_dir = Path(self.tempdir.name) / "archive"
+        backup_dir = Path(self.tempdir.name) / "backup"
+        pool_dir = Path(self.tempdir.name) / "opponent_pool"
+        anchor_path = pool_dir / "anchor_v2_rl.onnx"
+        anchor_path.parent.mkdir(parents=True, exist_ok=True)
+        anchor_path.write_text("anchor", encoding="utf-8")
+
+        with (
+            mock.patch.object(auto_trainer, "ARCHIVE_DIR", str(archive_dir)),
+            mock.patch.object(auto_trainer, "BACKUP_DIR", str(backup_dir)),
+            mock.patch.object(auto_trainer, "OPPONENT_POOL_DIR", str(pool_dir)),
+            mock.patch.object(
+                auto_trainer,
+                "PRIMARY_BASELINE_ONNX",
+                str(pool_dir / "accepted_iter_10021.onnx"),
+            ),
+            mock.patch.object(
+                auto_trainer,
+                "SECONDARY_POOL_ANCHOR_ONNX",
+                str(anchor_path),
+            ),
+            mock.patch.object(
+                auto_trainer,
+                "resolve_engine_executable",
+                side_effect=["selfplay.exe", "arena.exe"],
+            ),
+            mock.patch.object(
+                auto_trainer,
+                "log_training_runtime",
+                return_value=("python.exe", {}),
+            ),
+        ):
+            with self.assertRaisesRegex(FileNotFoundError, "Primary baseline not found"):
+                auto_trainer.validate_startup_requirements(logger)
+
+    def test_validate_startup_requirements_surfaces_missing_engine_executable(self):
+        logger, _ = self.make_logger()
+
+        with mock.patch.object(
+            auto_trainer,
+            "resolve_engine_executable",
+            side_effect=FileNotFoundError("HexTitan_Arena missing"),
+        ):
+            with self.assertRaisesRegex(FileNotFoundError, "HexTitan_Arena missing"):
+                auto_trainer.validate_startup_requirements(logger)
+
+    def test_validate_startup_requirements_surfaces_training_runtime_failure(self):
+        logger, _ = self.make_logger()
+        archive_dir = Path(self.tempdir.name) / "archive"
+        backup_dir = Path(self.tempdir.name) / "backup"
+        pool_dir = Path(self.tempdir.name) / "opponent_pool"
+        primary_path = pool_dir / "accepted_iter_10021.onnx"
+        anchor_path = pool_dir / "anchor_v2_rl.onnx"
+        pool_dir.mkdir(parents=True, exist_ok=True)
+        primary_path.write_text("primary", encoding="utf-8")
+        anchor_path.write_text("anchor", encoding="utf-8")
+
+        with (
+            mock.patch.object(auto_trainer, "ARCHIVE_DIR", str(archive_dir)),
+            mock.patch.object(auto_trainer, "BACKUP_DIR", str(backup_dir)),
+            mock.patch.object(auto_trainer, "OPPONENT_POOL_DIR", str(pool_dir)),
+            mock.patch.object(auto_trainer, "PRIMARY_BASELINE_ONNX", str(primary_path)),
+            mock.patch.object(auto_trainer, "SECONDARY_POOL_ANCHOR_ONNX", str(anchor_path)),
+            mock.patch.object(
+                auto_trainer,
+                "resolve_engine_executable",
+                side_effect=["selfplay.exe", "arena.exe"],
+            ),
+            mock.patch.object(
+                auto_trainer,
+                "log_training_runtime",
+                side_effect=RuntimeError("CUDA unavailable"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "CUDA unavailable"):
+                auto_trainer.validate_startup_requirements(logger)
+
+    def test_list_archived_files_ignores_quarantined_failed_iterations(self):
+        archive_dir = Path(self.tempdir.name) / "archive"
+        failed_dir = archive_dir / "failed"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        failed_dir.mkdir(parents=True, exist_ok=True)
+        current_archive = archive_dir / "data_iter_10021.jsonl"
+        failed_archive = failed_dir / "data_iter_10022.jsonl"
+        current_archive.write_text("ok\n", encoding="utf-8")
+        failed_archive.write_text("failed\n", encoding="utf-8")
+
+        with mock.patch.object(auto_trainer, "ARCHIVE_DIR", str(archive_dir)):
+            files = auto_trainer.list_archived_files()
+
+        self.assertEqual(files, [str(current_archive)])
+
+    def test_auto_trainer_lock_rejects_active_instance(self):
+        lock_path = Path(self.tempdir.name) / "auto_trainer.lock"
+        lock_path.write_text(json.dumps({"pid": 4242}), encoding="utf-8")
+        lock = auto_trainer.AutoTrainerLock(
+            str(lock_path),
+            pid_is_running_fn=lambda pid: pid == 4242,
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "4242"):
+            lock.acquire()
+
+    def test_auto_trainer_lock_replaces_stale_lock(self):
+        lock_path = Path(self.tempdir.name) / "auto_trainer.lock"
+        lock_path.write_text(json.dumps({"pid": 4242}), encoding="utf-8")
+        lock = auto_trainer.AutoTrainerLock(
+            str(lock_path),
+            pid_is_running_fn=lambda pid: False,
+        )
+
+        with mock.patch.object(auto_trainer.os, "getpid", return_value=7777):
+            payload = lock.acquire()
+
+        persisted = json.loads(lock_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["pid"], 7777)
+        self.assertEqual(persisted["pid"], 7777)
+        lock.release()
+        self.assertFalse(lock_path.exists())

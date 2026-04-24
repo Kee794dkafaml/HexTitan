@@ -29,6 +29,7 @@ Training/__pycache__/
 Training/.venv/
 Training/env/
 Training/hextitan_env/
+Training/auto_trainer.lock
 *.py[cod]
 
 # --- Data & Models (DO NOT COMMIT LARGE FILES) ---
