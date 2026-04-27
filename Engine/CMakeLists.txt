@@ -198,3 +198,34 @@ add_custom_command(TARGET HexTitan_Arena POST_BUILD
         $<TARGET_FILE_DIR:HexTitan_Arena>
     COMMENT "Copying ONNX Runtime DLLs for Arena..."
 )
+
+# =============================================================================
+# Lightweight Engine Tests (no external test framework)
+# =============================================================================
+add_executable(HexTitan_EngineTests
+    tests/test_time_control.cpp
+    src/inference/NeuralNet.cpp
+)
+
+target_include_directories(HexTitan_EngineTests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${ONNX_ROOT}/include
+)
+
+target_link_libraries(HexTitan_EngineTests PRIVATE
+    onnxruntime
+    onnxruntime_providers_cuda
+)
+
+if(MSVC)
+    target_compile_options(HexTitan_EngineTests PRIVATE /W4 /utf-8)
+else()
+    target_compile_options(HexTitan_EngineTests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_custom_command(TARGET HexTitan_EngineTests POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${ORT_DLLS}
+        $<TARGET_FILE_DIR:HexTitan_EngineTests>
+    COMMENT "Copying ONNX Runtime DLLs for EngineTests..."
+)

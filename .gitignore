@@ -6,6 +6,7 @@
 .vscode/
 .vs/
 .idea/
+.codex_tmp/
 *.log
 Thumbs.db
 Desktop.ini
@@ -43,5 +44,6 @@ Training/models/
 # Build directories
 build/
 build-vs/
+build-vs-*/
 *.pdb
 *.obj

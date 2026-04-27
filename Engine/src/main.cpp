@@ -7,8 +7,11 @@
 
 #include "core/HexBoard.hpp"
 #include "core/MCTS.hpp"
+#include "core/TimeControl.hpp"
 #include "inference/NeuralNet.h"
 
+#include <algorithm>
+#include <atomic>
 #include <iostream>
 #include <cmath>
 #include <future>
@@ -30,7 +33,6 @@ static void glfwErrorCallback(int error, const char* description) {
 // Pointy-topped hexagon math constants
 static constexpr float HEX_SIZE = 25.0f;
 static constexpr float SQRT3 = 1.7320508075688772f;  // sqrt(3)
-static constexpr int AI_THINK_TIME_MS = 15000;         // 15s hard ceiling (early exit handles simple positions)
 
 // Game state enum
 enum class GameState {
@@ -124,6 +126,22 @@ static std::string saveSGF(const std::vector<int>& history, bool redWon, bool bl
     return "";  // Failed to save
 }
 
+struct AITurnClockRecord {
+    int budgetMs{0};
+    int spentMs{0};
+};
+
+static std::string formatClockMs(int totalMs) {
+    const int clampedMs = std::max(0, totalMs);
+    const int totalSeconds = clampedMs / 1000;
+    const int minutes = totalSeconds / 60;
+    const int seconds = totalSeconds % 60;
+
+    std::ostringstream oss;
+    oss << minutes << ":" << std::setw(2) << std::setfill('0') << seconds;
+    return oss.str();
+}
+
 int main() {
     // Initialize GLFW
     glfwSetErrorCallback(glfwErrorCallback);
@@ -173,8 +191,14 @@ int main() {
     GameState gameState = GameState::Playing;
     bool humanPlaysRed = true;  // Human plays Red (first) by default
     bool aiThinking = false;
-    std::future<int> aiFuture;
+    std::future<HexTitan::MCTS::TimedSearchResult> aiFuture;
     std::vector<int> moveHistory;  // History of all moves for undo feature
+    const HexTitan::TimeControlConfig aiTimeConfig{};
+    HexTitan::GameClockState aiClock =
+        HexTitan::TimeControl::makeInitialState(aiTimeConfig);
+    std::optional<HexTitan::TurnBudgetDecision> pendingBudgetDecision;
+    std::shared_ptr<std::atomic<bool>> aiCancelRequested;
+    std::vector<AITurnClockRecord> aiTurnClockHistory;
     std::string sgfStatusMessage;   // Status message for SGF export
     float sgfStatusTimer = 0.0f;    // Timer to show status message
 
@@ -187,14 +211,47 @@ int main() {
         }
     };
 
+    auto syncClockDisplayFromHistory = [&]() {
+        if (!aiTurnClockHistory.empty()) {
+            aiClock.lastBudgetMs = aiTurnClockHistory.back().budgetMs;
+            aiClock.lastSpentMs = aiTurnClockHistory.back().spentMs;
+        } else {
+            aiClock.lastBudgetMs = 0;
+            aiClock.lastSpentMs = 0;
+        }
+    };
+
+    auto cancelActiveAiSearch = [&]() {
+        if (aiCancelRequested) {
+            aiCancelRequested->store(true, std::memory_order_release);
+        }
+
+        if (aiFuture.valid()) {
+            try {
+                aiFuture.wait();
+                aiFuture.get();
+            } catch (const std::exception& ex) {
+                std::cerr << "[MCTS] Cancelled AI task ended with exception: "
+                          << ex.what() << std::endl;
+            } catch (...) {
+                std::cerr << "[MCTS] Cancelled AI task ended with unknown exception."
+                          << std::endl;
+            }
+        }
+
+        aiCancelRequested.reset();
+        aiThinking = false;
+    };
+
     // Lambda to reset the game
     auto resetGame = [&]() {
+        cancelActiveAiSearch();
         board = HexTitan::HexBoard();
         gameState = GameState::Playing;
-        aiThinking = false;
         moveHistory.clear();
-        // If future is valid but not ready, we just abandon it
-        // (it will complete in background and be ignored)
+        pendingBudgetDecision.reset();
+        aiTurnClockHistory.clear();
+        HexTitan::TimeControl::reset(aiClock, aiTimeConfig);
     };
 
     // Lambda to undo last move pair (human + AI response)
@@ -204,6 +261,13 @@ int main() {
         // Remove the last 2 moves (human's move and AI's response)
         moveHistory.pop_back();
         moveHistory.pop_back();
+
+        if (!aiTurnClockHistory.empty()) {
+            HexTitan::TimeControl::refundSpentTime(
+                aiClock, aiTimeConfig, aiTurnClockHistory.back().spentMs);
+            aiTurnClockHistory.pop_back();
+        }
+        syncClockDisplayFromHistory();
 
         // Reset board and replay all remaining moves
         board = HexTitan::HexBoard();
@@ -318,6 +382,27 @@ int main() {
             ? ImVec4(1.0f, 0.3f, 0.3f, 1.0f) 
             : ImVec4(0.3f, 0.5f, 1.0f, 1.0f);
         ImGui::TextColored(currentColor, "%s", currentPlayerText);
+        ImGui::Text("AI Time Left: %s", formatClockMs(aiClock.remainingTimeMs).c_str());
+        if (aiThinking && pendingBudgetDecision) {
+            ImGui::Text("Current Budget: %.2fs",
+                        static_cast<float>(pendingBudgetDecision->budgetMs) / 1000.0f);
+        } else {
+            ImGui::Text("Last Budget: %.2fs",
+                        static_cast<float>(aiClock.lastBudgetMs) / 1000.0f);
+
+            if (gameState == GameState::Playing) {
+                const int projectedNextBudgetMs =
+                    HexTitan::TimeControl::projectNextAiBudgetMs(
+                        aiTimeConfig,
+                        board.moveCount,
+                        aiClock.remainingTimeMs,
+                        isHumanTurn());
+                ImGui::Text("Projected Next: %.2fs",
+                            static_cast<float>(projectedNextBudgetMs) / 1000.0f);
+            }
+        }
+        ImGui::Text("Last Spent: %.2fs",
+                    static_cast<float>(aiClock.lastSpentMs) / 1000.0f);
 
         ImGui::Separator();
 
@@ -374,9 +459,11 @@ int main() {
         }
         if (ImGui::RadioButton("Red (First)", humanPlaysRed)) {
             humanPlaysRed = true;
+            resetGame();
         }
         if (ImGui::RadioButton("Blue (Second)", !humanPlaysRed)) {
             humanPlaysRed = false;
+            resetGame();
         }
         if (!canChangeSide) {
             ImGui::EndDisabled();
@@ -481,10 +568,21 @@ int main() {
 
         // AI turn logic
         if (gameState == GameState::Playing && !isHumanTurn() && !aiThinking && brain) {
+            pendingBudgetDecision = HexTitan::TimeControl::decideTurnBudget(
+                aiTimeConfig,
+                HexTitan::TurnBudgetRequest{board.moveCount, aiClock.remainingTimeMs});
+
+            HexTitan::MCTS::SearchOptions searchOptions;
+            searchOptions.timeLimitMs = pendingBudgetDecision->budgetMs;
+            aiCancelRequested = std::make_shared<std::atomic<bool>>(false);
+            searchOptions.cancelRequested = aiCancelRequested.get();
+
             // Start AI thinking in background thread
             aiThinking = true;
-            aiFuture = std::async(std::launch::async, [boardCopy = board, netPtr = brain.get()]() {
-                return HexTitan::MCTS::getBestMove(boardCopy, netPtr, AI_THINK_TIME_MS);
+            aiFuture = std::async(
+                std::launch::async,
+                [boardCopy = board, netPtr = brain.get(), searchOptions]() {
+                    return HexTitan::MCTS::runTimedSearch(boardCopy, netPtr, searchOptions);
             });
         }
 
@@ -492,19 +590,66 @@ int main() {
         if (aiThinking && aiFuture.valid()) {
             auto status = aiFuture.wait_for(std::chrono::milliseconds(0));
             if (status == std::future_status::ready) {
-                int aiMove = aiFuture.get();
+                const auto searchResult = aiFuture.get();
                 aiThinking = false;
+                aiCancelRequested.reset();
+                int aiMove = searchResult.bestMove;
+                bool usedEmergencyFallback = false;
 
-                if (aiMove >= 0 && board.isCellEmpty(aiMove) && gameState == GameState::Playing) {
+                if (gameState == GameState::Playing &&
+                    (aiMove < 0 || !board.isCellEmpty(aiMove))) {
+                    aiMove = HexTitan::MCTS::selectFallbackMove(board);
+                    usedEmergencyFallback = aiMove >= 0;
+                }
+
+                if (pendingBudgetDecision) {
+                    HexTitan::TimeControl::applySpentTime(
+                        aiClock,
+                        searchResult.elapsedMs,
+                        pendingBudgetDecision->budgetMs);
+
+                    const double simsPerSec = searchResult.elapsedMs > 0
+                        ? static_cast<double>(searchResult.simulations) * 1000.0
+                            / static_cast<double>(searchResult.elapsedMs)
+                        : 0.0;
+
+                    std::cout << std::fixed << std::setprecision(2)
+                              << "[TimeControl] Phase="
+                              << HexTitan::TimeControl::phaseName(
+                                     pendingBudgetDecision->phase)
+                              << " | Remaining=" << aiClock.remainingTimeMs
+                              << "ms | Budget=" << pendingBudgetDecision->budgetMs
+                              << "ms | Spent=" << searchResult.elapsedMs
+                              << "ms | Sims=" << searchResult.simulations
+                              << " | Sims/s=" << simsPerSec
+                              << " | EarlyStop="
+                              << (searchResult.earlyTerminated ? "Yes" : "No")
+                              << " | Fallback="
+                              << (usedEmergencyFallback ? "gui"
+                                  : (searchResult.usedFallbackMove ? "search" : "none"))
+                              << std::endl;
+                }
+
+                if (aiMove >= 0 && board.isCellEmpty(aiMove)
+                    && gameState == GameState::Playing) {
                     HexTitan::Player movingPlayer = board.sideToMove;
                     board.doMove(aiMove);
                     moveHistory.push_back(aiMove);  // Record AI move in history
+                    aiTurnClockHistory.push_back(AITurnClockRecord{
+                        pendingBudgetDecision ? pendingBudgetDecision->budgetMs : 0,
+                        searchResult.elapsedMs,
+                    });
+                    syncClockDisplayFromHistory();
 
                     // Check for win
                     if (board.checkWin(movingPlayer)) {
                         gameState = (movingPlayer == HexTitan::Player::Red) ? GameState::RedWins : GameState::BlueWins;
                     }
+                } else if (gameState == GameState::Playing) {
+                    std::cerr << "[MCTS] ERROR: AI failed to produce a legal move." << std::endl;
                 }
+
+                pendingBudgetDecision.reset();
             }
         }
 
@@ -521,6 +666,8 @@ int main() {
 
         glfwSwapBuffers(window);
     }
+
+    cancelActiveAiSearch();
 
     // Cleanup
     ImGui_ImplOpenGL3_Shutdown();

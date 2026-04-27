@@ -207,6 +207,37 @@ class SemiAutoTrainerTests(unittest.TestCase):
         self.assertEqual(run_training_python.call_args_list[1].args[:3], (logger, "python.exe", "train_rl.py"))
         self.assertEqual(result["prepare_data"]["n_samples"], 42)
 
+    def test_update_opponent_pool_preserves_primary_baseline_when_pruning(self):
+        logger, _ = self.make_logger()
+        pool_dir = Path(self.tempdir.name) / "opponent_pool"
+        pool_dir.mkdir(parents=True, exist_ok=True)
+        best_onnx = Path(self.tempdir.name) / "hextitan_v2_rl.onnx"
+        best_onnx.write_text("candidate", encoding="utf-8")
+
+        for iteration in range(10021, 10033):
+            (pool_dir / f"accepted_iter_{iteration:04d}.onnx").write_text(
+                f"accepted-{iteration}",
+                encoding="utf-8",
+            )
+
+        with (
+            mock.patch.object(semi_auto_trainer, "BEST_ONNX", str(best_onnx)),
+            mock.patch.object(semi_auto_trainer, "OPPONENT_POOL_DIR", str(pool_dir)),
+            mock.patch.object(
+                semi_auto_trainer,
+                "PRIMARY_BASELINE_ONNX",
+                str(pool_dir / "accepted_iter_10021.onnx"),
+            ),
+            mock.patch.object(semi_auto_trainer, "MAX_OPPONENT_POOL_MODELS", 12),
+        ):
+            semi_auto_trainer.update_opponent_pool(10033, logger)
+
+        snapshots = sorted(p.name for p in pool_dir.glob("accepted_iter_*.onnx"))
+        self.assertEqual(len(snapshots), 12)
+        self.assertIn("accepted_iter_10021.onnx", snapshots)
+        self.assertNotIn("accepted_iter_10022.onnx", snapshots)
+        self.assertIn("accepted_iter_10033.onnx", snapshots)
+
 
 if __name__ == "__main__":
     unittest.main()

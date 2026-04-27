@@ -270,8 +270,22 @@ def update_opponent_pool(iteration, log):
         ),
     )
 
+    protected_snapshot = os.path.normcase(os.path.abspath(PRIMARY_BASELINE_ONNX))
     while len(snapshots) > MAX_OPPONENT_POOL_MODELS:
-        stale = snapshots.pop(0)
+        stale_index = next(
+            (
+                idx for idx, candidate in enumerate(snapshots)
+                if os.path.normcase(os.path.abspath(candidate)) != protected_snapshot
+            ),
+            None,
+        )
+        if stale_index is None:
+            log.warning(
+                "Opponent pool exceeded limit, but no pruneable accepted snapshot "
+                "was found outside the protected primary baseline."
+            )
+            break
+        stale = snapshots.pop(stale_index)
         os.remove(stale)
         log.info(f"Opponent pool pruned: {os.path.basename(stale)}")
 

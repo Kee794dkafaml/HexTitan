@@ -306,6 +306,42 @@ class AutoTrainerTests(unittest.TestCase):
             with self.assertRaisesRegex(FileNotFoundError, "Primary baseline not found"):
                 auto_trainer.validate_startup_requirements(logger)
 
+    def test_validate_startup_requirements_requires_anchor_even_when_best_onnx_exists(self):
+        logger, _ = self.make_logger()
+        archive_dir = Path(self.tempdir.name) / "archive"
+        backup_dir = Path(self.tempdir.name) / "backup"
+        pool_dir = Path(self.tempdir.name) / "opponent_pool"
+        primary_path = pool_dir / "accepted_iter_10021.onnx"
+        best_onnx_path = Path(self.tempdir.name) / "hextitan_v2_rl.onnx"
+        pool_dir.mkdir(parents=True, exist_ok=True)
+        primary_path.write_text("primary", encoding="utf-8")
+        best_onnx_path.write_text("best", encoding="utf-8")
+
+        with (
+            mock.patch.object(auto_trainer, "ARCHIVE_DIR", str(archive_dir)),
+            mock.patch.object(auto_trainer, "BACKUP_DIR", str(backup_dir)),
+            mock.patch.object(auto_trainer, "OPPONENT_POOL_DIR", str(pool_dir)),
+            mock.patch.object(auto_trainer, "PRIMARY_BASELINE_ONNX", str(primary_path)),
+            mock.patch.object(
+                auto_trainer,
+                "SECONDARY_POOL_ANCHOR_ONNX",
+                str(pool_dir / "anchor_v2_rl.onnx"),
+            ),
+            mock.patch.object(auto_trainer, "BEST_ONNX", str(best_onnx_path)),
+            mock.patch.object(
+                auto_trainer,
+                "resolve_engine_executable",
+                side_effect=["selfplay.exe", "arena.exe"],
+            ),
+            mock.patch.object(
+                auto_trainer,
+                "log_training_runtime",
+                return_value=("python.exe", {"cuda": "ok"}),
+            ),
+        ):
+            with self.assertRaisesRegex(FileNotFoundError, "Secondary anchor not found"):
+                auto_trainer.validate_startup_requirements(logger)
+
     def test_validate_startup_requirements_surfaces_missing_engine_executable(self):
         logger, _ = self.make_logger()
 
@@ -362,6 +398,37 @@ class AutoTrainerTests(unittest.TestCase):
             files = auto_trainer.list_archived_files()
 
         self.assertEqual(files, [str(current_archive)])
+
+    def test_update_opponent_pool_preserves_primary_baseline_when_pruning(self):
+        logger, _ = self.make_logger()
+        pool_dir = Path(self.tempdir.name) / "opponent_pool"
+        pool_dir.mkdir(parents=True, exist_ok=True)
+        best_onnx = Path(self.tempdir.name) / "hextitan_v2_rl.onnx"
+        best_onnx.write_text("candidate", encoding="utf-8")
+
+        for iteration in range(10021, 10033):
+            (pool_dir / f"accepted_iter_{iteration:04d}.onnx").write_text(
+                f"accepted-{iteration}",
+                encoding="utf-8",
+            )
+
+        with (
+            mock.patch.object(auto_trainer, "BEST_ONNX", str(best_onnx)),
+            mock.patch.object(auto_trainer, "OPPONENT_POOL_DIR", str(pool_dir)),
+            mock.patch.object(
+                auto_trainer,
+                "PRIMARY_BASELINE_ONNX",
+                str(pool_dir / "accepted_iter_10021.onnx"),
+            ),
+            mock.patch.object(auto_trainer, "MAX_OPPONENT_POOL_MODELS", 12),
+        ):
+            auto_trainer.update_opponent_pool(10033, logger)
+
+        snapshots = sorted(p.name for p in pool_dir.glob("accepted_iter_*.onnx"))
+        self.assertEqual(len(snapshots), 12)
+        self.assertIn("accepted_iter_10021.onnx", snapshots)
+        self.assertNotIn("accepted_iter_10022.onnx", snapshots)
+        self.assertIn("accepted_iter_10033.onnx", snapshots)
 
     def test_auto_trainer_lock_rejects_active_instance(self):
         lock_path = Path(self.tempdir.name) / "auto_trainer.lock"

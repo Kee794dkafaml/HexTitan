@@ -11,6 +11,7 @@ Key differences from SL train.py:
     - Exports to hextitan_v2_rl.onnx
 """
 
+import math
 import os
 import sys
 import time
@@ -132,6 +133,13 @@ def resolve_initial_checkpoint_path(
     return None
 
 
+def load_model_state_dict(checkpoint):
+    """Accept either a raw state_dict or a checkpoint dict with model_state_dict."""
+    if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
+        return checkpoint['model_state_dict']
+    return checkpoint
+
+
 # =============================================================================
 # Dataset
 # =============================================================================
@@ -232,13 +240,14 @@ def create_dataloader(
     num_workers: int,
 ) -> DataLoader:
     """Create a DataLoader with the requested worker count."""
+    dataset_size = len(dataset)
     loader_kwargs = {
         "dataset": dataset,
         "batch_size": config.BATCH_SIZE,
         "shuffle": True,
         "num_workers": num_workers,
         "pin_memory": config.PIN_MEMORY,
-        "drop_last": True,
+        "drop_last": dataset_size >= config.BATCH_SIZE,
         "persistent_workers": num_workers > 0,
     }
     if num_workers > 0:
@@ -482,10 +491,7 @@ def main() -> None:
                 f"Starting from SL baseline: {pretrained_path}"
             )
         checkpoint = torch.load(pretrained_path, map_location=device)
-        if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
-            model.load_state_dict(checkpoint['model_state_dict'])
-        else:
-            model.load_state_dict(checkpoint)
+        model.load_state_dict(load_model_state_dict(checkpoint))
         print(f"[RL-Init] Weights loaded successfully.")
     else:
         print(f"[WARNING] No pre-trained models found. Starting from scratch (random weights)!")
@@ -497,6 +503,11 @@ def main() -> None:
     print("\n" + "=" * 60)
     print("Loading RL dataset...")
     dataset = RLHexDataset(config.DATA_DIR)
+    dataset_size = len(dataset)
+    if dataset_size <= 0:
+        raise ValueError(
+            "Replay dataset is empty. Need at least one training sample before RL training."
+        )
 
     cpu_count = os.cpu_count() or config.NUM_WORKERS or 1
     effective_workers = min(config.NUM_WORKERS, max(cpu_count - 2, 0))
@@ -505,6 +516,11 @@ def main() -> None:
         config,
         effective_workers,
     )
+    if len(dataloader) <= 0:
+        raise ValueError(
+            "Replay dataset produced 0 training batches. "
+            f"samples={dataset_size}, batch_size={config.BATCH_SIZE}"
+        )
 
     print(f"Batches per epoch: {len(dataloader)}")
     print(f"DataLoader workers: {effective_workers}")
@@ -544,6 +560,7 @@ def main() -> None:
     print("=" * 60 + "\n")
 
     best_loss = float('inf')
+    best_path: Optional[str] = None
 
     for epoch in range(config.EPOCHS):
         epoch_start = time.time()
@@ -579,7 +596,7 @@ def main() -> None:
         )
 
         # Track best model
-        if avg_total < best_loss:
+        if math.isfinite(avg_total) and avg_total < best_loss:
             best_loss = avg_total
             best_path = os.path.join(config.MODEL_DIR, "best_model_rl.pth")
             torch.save(model.state_dict(), best_path)
@@ -590,6 +607,12 @@ def main() -> None:
     # Export to ONNX
     print("\n" + "=" * 60)
     print("Exporting to ONNX...")
+    if best_path is None:
+        raise RuntimeError(
+            "RL training did not produce a finite best checkpoint. Skipping ONNX export."
+        )
+    best_checkpoint = torch.load(best_path, map_location=device)
+    model.load_state_dict(load_model_state_dict(best_checkpoint))
     export_to_onnx(model, config.ONNX_PATH, device)
 
     print("\n" + "=" * 60)

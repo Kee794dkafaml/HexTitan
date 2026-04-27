@@ -130,6 +130,11 @@ class BatchService {
     std::condition_variable cv_;
 
 public:
+    struct ServeResult {
+        bool earlyTerminated{false};
+        bool cancelled{false};
+    };
+
     explicit BatchService(hextitan::NeuralNet* net) : net_(net) {}
 
     /// Called by worker threads.  Submits a board tensor for evaluation and
@@ -153,16 +158,26 @@ public:
     /// them to the GPU, and manages the search time limit.  Also performs
     /// adaptive early termination when the best move is statistically obvious.
     /// Exits once all workers have finished and the queue is fully drained.
-    void serve(size_t maxBatchSize,
-               std::chrono::steady_clock::time_point deadline,
-               std::atomic<bool>& searchDone,
-               const std::atomic<int>& activeWorkers,
-               const MCTSNode* root)
+    [[nodiscard]] ServeResult serve(size_t maxBatchSize,
+                                    std::chrono::steady_clock::time_point deadline,
+                                    std::atomic<bool>& searchDone,
+                                    const std::atomic<int>& activeWorkers,
+                                    const MCTSNode* root,
+                                    const std::atomic<bool>* cancelRequested = nullptr,
+                                    bool enableEarlyTermination = true)
     {
+        ServeResult result;
         constexpr auto kTimeout = std::chrono::milliseconds(1);
         auto lastEarlyCheck = std::chrono::steady_clock::now();
 
         while (true) {
+            if (!searchDone.load(std::memory_order_relaxed) &&
+                cancelRequested != nullptr &&
+                cancelRequested->load(std::memory_order_relaxed)) {
+                result.cancelled = true;
+                searchDone.store(true, std::memory_order_release);
+            }
+
             // -- Check time limit -----------------------------------------
             if (!searchDone.load(std::memory_order_relaxed) &&
                 std::chrono::steady_clock::now() >= deadline) {
@@ -170,12 +185,13 @@ public:
             }
 
             // -- Adaptive early termination (every ~100ms) ----------------
-            if (!searchDone.load(std::memory_order_relaxed)) {
+            if (enableEarlyTermination &&
+                !searchDone.load(std::memory_order_relaxed)) {
                 const auto now = std::chrono::steady_clock::now();
                 if (now - lastEarlyCheck >= std::chrono::milliseconds(100)) {
                     lastEarlyCheck = now;
                     if (shouldTerminateEarly(root)) {
-                        std::cout << "[MCTS] Early termination triggered.\n";
+                        result.earlyTerminated = true;
                         searchDone.store(true, std::memory_order_release);
                     }
                 }
@@ -220,6 +236,8 @@ public:
                 }
             }
         }
+
+        return result;
     }
 
     /// Self-play variant of serve(): terminates based on simulation count
@@ -325,6 +343,152 @@ public:
 
     static constexpr double C_PUCT = 1.5;
 
+    struct SearchOptions {
+        int timeLimitMs{14500};
+        int numThreads{6};
+        int batchSize{8};
+        const std::atomic<bool>* cancelRequested{nullptr};
+        bool enableEarlyTermination{true};
+    };
+
+    struct TimedSearchResult {
+        int bestMove{-1};
+        int elapsedMs{0};
+        int simulations{0};
+        bool earlyTerminated{false};
+        bool cancelled{false};
+        bool usedFallbackMove{false};
+        int bestChildVisits{0};
+        int secondChildVisits{0};
+        double bestChildQ{0.0};
+    };
+
+    [[nodiscard]] static int selectFallbackMove(const HexBoard& state) noexcept {
+        constexpr int kCenter = BOARD_SIZE / 2;
+
+        int bestMove = -1;
+        int bestDistance = std::numeric_limits<int>::max();
+
+        for (int move = 0; move < NUM_CELLS; ++move) {
+            if (!state.isCellEmpty(move)) {
+                continue;
+            }
+
+            const int row = move / BOARD_SIZE;
+            const int col = move % BOARD_SIZE;
+            const int distance = (row - kCenter) * (row - kCenter)
+                               + (col - kCenter) * (col - kCenter);
+
+            if (distance < bestDistance ||
+                (distance == bestDistance && move < bestMove)) {
+                bestDistance = distance;
+                bestMove = move;
+            }
+        }
+
+        return bestMove;
+    }
+
+    /// Run parallel MCTS for `timeLimitMs` milliseconds and return the
+    /// most-visited root move.
+    [[nodiscard]] static TimedSearchResult runTimedSearch(
+            const HexBoard& rootState,
+            hextitan::NeuralNet* net,
+            const SearchOptions& options = {})
+    {
+        const auto searchStart = std::chrono::steady_clock::now();
+
+        if (options.cancelRequested != nullptr &&
+            options.cancelRequested->load(std::memory_order_relaxed)) {
+            TimedSearchResult result;
+            result.bestMove = selectFallbackMove(rootState);
+            result.cancelled = true;
+            result.usedFallbackMove = result.bestMove >= 0;
+            result.elapsedMs = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - searchStart).count());
+            return result;
+        }
+
+        // Opening book: play center on an empty board.
+        if (rootState.moveCount == 0) {
+            TimedSearchResult result;
+            result.bestMove = 60;
+            return result;
+        }
+
+        const int onlyLegalMove = findOnlyLegalMove(rootState);
+        if (onlyLegalMove >= 0) {
+            TimedSearchResult result;
+            result.bestMove = onlyLegalMove;
+            return result;
+        }
+
+        if (options.timeLimitMs <= 1 || options.numThreads <= 0) {
+            TimedSearchResult result;
+            result.bestMove = selectFallbackMove(rootState);
+            result.usedFallbackMove = result.bestMove >= 0;
+            result.elapsedMs = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - searchStart).count());
+            return result;
+        }
+
+        assert(net != nullptr);
+
+        auto root = std::make_unique<MCTSNode>();
+        BatchService batchService(net);
+
+        std::atomic<bool> searchDone{false};
+        std::atomic<int>  activeWorkers{options.numThreads};
+        std::atomic<int>  totalSimulations{0};
+
+        const auto deadline = searchStart
+                            + std::chrono::milliseconds(options.timeLimitMs);
+
+        // -- Launch worker threads ----------------------------------------
+        std::vector<std::thread> workers;
+        workers.reserve(options.numThreads);
+
+        for (int t = 0; t < options.numThreads; ++t) {
+            workers.emplace_back([&, rootPtr = root.get()]() {
+                workerLoop(rootPtr, rootState, batchService,
+                           searchDone, totalSimulations,
+                           options.cancelRequested);
+                activeWorkers.fetch_sub(1, std::memory_order_release);
+                batchService.notify();
+            });
+        }
+
+        // -- Main thread: run the batch server ----------------------------
+        const auto serveResult = batchService.serve(
+            static_cast<size_t>(options.batchSize), deadline,
+            searchDone, activeWorkers, root.get(),
+            options.cancelRequested,
+            options.enableEarlyTermination);
+
+        // -- Join all worker threads --------------------------------------
+        for (auto& w : workers) w.join();
+
+        TimedSearchResult result;
+        result.simulations = totalSimulations.load(std::memory_order_relaxed);
+        result.bestMove = selectMostVisitedMove(root.get());
+        if (result.bestMove < 0) {
+            result.bestMove = selectFallbackMove(rootState);
+            result.usedFallbackMove = result.bestMove >= 0;
+        }
+        result.earlyTerminated = serveResult.earlyTerminated;
+        result.cancelled = serveResult.cancelled
+            || (options.cancelRequested != nullptr
+                && options.cancelRequested->load(std::memory_order_relaxed));
+        result.elapsedMs = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - searchStart).count());
+        populateRootSummary(root.get(), result);
+
+        return result;
+    }
+
     /// Run parallel MCTS for `timeLimitMs` milliseconds and return the
     /// most-visited root move.
     [[nodiscard]] static int getBestMove(const HexBoard& rootState,
@@ -333,50 +497,15 @@ public:
                                          int numThreads = 6,
                                          int batchSize = 8)
     {
-        assert(net != nullptr);
+        SearchOptions options;
+        options.timeLimitMs = timeLimitMs;
+        options.numThreads = numThreads;
+        options.batchSize = batchSize;
 
-        // Opening book: play center on an empty board.
-        if (rootState.moveCount == 0) {
-            std::cout << "[MCTS] Opening Book: Playing Center (K6)" << std::endl;
-            return 60;
-        }
+        const auto result = runTimedSearch(rootState, net, options);
+        printSearchStats(result, timeLimitMs, numThreads);
 
-        auto root = std::make_unique<MCTSNode>();
-        BatchService batchService(net);
-
-        std::atomic<bool> searchDone{false};
-        std::atomic<int>  activeWorkers{numThreads};
-        std::atomic<int>  totalSimulations{0};
-
-        const auto deadline = std::chrono::steady_clock::now()
-                            + std::chrono::milliseconds(timeLimitMs);
-
-        // -- Launch worker threads ----------------------------------------
-        std::vector<std::thread> workers;
-        workers.reserve(numThreads);
-
-        for (int t = 0; t < numThreads; ++t) {
-            workers.emplace_back([&, rootPtr = root.get()]() {
-                workerLoop(rootPtr, rootState, batchService,
-                           searchDone, totalSimulations);
-                activeWorkers.fetch_sub(1, std::memory_order_release);
-                batchService.notify();
-            });
-        }
-
-        // -- Main thread: run the batch server ----------------------------
-        batchService.serve(static_cast<size_t>(batchSize), deadline,
-                           searchDone, activeWorkers, root.get());
-
-        // -- Join all worker threads --------------------------------------
-        for (auto& w : workers) w.join();
-
-        // -- Select best move and print stats -----------------------------
-        const int sims     = totalSimulations.load(std::memory_order_relaxed);
-        const int bestMove = selectMostVisitedMove(root.get());
-        printSearchStats(root.get(), bestMove, sims, timeLimitMs, numThreads);
-
-        return bestMove;
+        return result.bestMove;
     }
 
     // -----------------------------------------------------------------
@@ -457,7 +586,7 @@ public:
         for (int t = 0; t < numThreads; ++t) {
             workers.emplace_back([&, rootPtr = root.get()]() {
                 workerLoop(rootPtr, rootState, batchService,
-                           searchDone, totalSimulations);
+                           searchDone, totalSimulations, nullptr);
                 activeWorkers.fetch_sub(1, std::memory_order_release);
                 batchService.notify();
             });
@@ -544,12 +673,19 @@ private:
                            const HexBoard& rootState,
                            BatchService& batchService,
                            std::atomic<bool>& searchDone,
-                           std::atomic<int>& totalSimulations)
+                           std::atomic<int>& totalSimulations,
+                           const std::atomic<bool>* cancelRequested)
     {
         std::vector<float> tensorBuffer;
         tensorBuffer.reserve(3 * NUM_CELLS);
 
         while (!searchDone.load(std::memory_order_relaxed)) {
+            if (cancelRequested != nullptr &&
+                cancelRequested->load(std::memory_order_relaxed)) {
+                searchDone.store(true, std::memory_order_release);
+                break;
+            }
+
             HexBoard state = rootState;
             MCTSNode* node = root;
             std::vector<MCTSNode*> path;
@@ -701,33 +837,70 @@ private:
         return bestMove;
     }
 
-    // ------------------------------------------------------------------
-    // printSearchStats – dump post-search diagnostics to stdout.
-    // ------------------------------------------------------------------
-    static void printSearchStats(const MCTSNode* root, int bestMove,
-                                 int simulations, int timeLimitMs,
-                                 int numThreads)
+    static void populateRootSummary(const MCTSNode* root,
+                                    TimedSearchResult& result) noexcept
     {
-        std::cout << "--------------------------------------------------\n";
-        std::cout << "[MCTS] Sims: " << simulations
-                  << " | Time: " << timeLimitMs << "ms"
-                  << " | Threads: " << numThreads << "\n";
-
-        // Find the child node that matches bestMove.
         const MCTSNode* bestChild = nullptr;
+        int bestVisits = -1;
+        int secondVisits = -1;
+
         for (const auto& child : root->children) {
-            if (child->move == bestMove) {
+            const int visits = child->visits.load(std::memory_order_relaxed);
+            if (visits > bestVisits) {
+                secondVisits = bestVisits;
+                bestVisits = visits;
                 bestChild = child.get();
-                break;
+            } else if (visits > secondVisits) {
+                secondVisits = visits;
             }
         }
 
-        if (bestChild) {
+        result.bestChildVisits = std::max(0, bestVisits);
+        result.secondChildVisits = std::max(0, secondVisits);
+        result.bestChildQ = bestChild != nullptr ? bestChild->Q() : 0.0;
+    }
+
+    [[nodiscard]] static int findOnlyLegalMove(const HexBoard& state) noexcept {
+        int onlyLegalMove = -1;
+
+        for (int move = 0; move < NUM_CELLS; ++move) {
+            if (!state.isCellEmpty(move)) {
+                continue;
+            }
+
+            if (onlyLegalMove >= 0) {
+                return -1;
+            }
+
+            onlyLegalMove = move;
+        }
+
+        return onlyLegalMove;
+    }
+
+    // ------------------------------------------------------------------
+    // printSearchStats – dump post-search diagnostics to stdout.
+    // ------------------------------------------------------------------
+    static void printSearchStats(const TimedSearchResult& result,
+                                 int timeLimitMs,
+                                 int numThreads)
+    {
+        std::cout << "--------------------------------------------------\n";
+        std::cout << "[MCTS] Sims: " << result.simulations
+                  << " | Time: " << timeLimitMs << "ms"
+                  << " | Threads: " << numThreads << "\n";
+        if (result.bestMove >= 0) {
             std::cout << std::fixed << std::setprecision(3);
-            std::cout << "[MCTS] Best Move: " << bestChild->move
-                      << " (Visits: " << bestChild->visits.load(std::memory_order_relaxed)
-                      << ", Q: " << bestChild->Q()
-                      << ", Prior: " << bestChild->prior_probability << ")\n";
+            std::cout << "[MCTS] Best Move: " << result.bestMove
+                      << " (Visits: " << result.bestChildVisits
+                      << ", Q: " << result.bestChildQ
+                      << ", Cancelled: "
+                      << (result.cancelled ? "Yes" : "No")
+                      << ", EarlyStop: "
+                      << (result.earlyTerminated ? "Yes" : "No")
+                      << ", Fallback: "
+                      << (result.usedFallbackMove ? "Yes" : "No")
+                      << ")\n";
         }
 
         std::cout << "--------------------------------------------------" << std::endl;
