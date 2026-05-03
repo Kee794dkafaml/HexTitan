@@ -51,6 +51,25 @@ class SemiAutoTrainerTests(unittest.TestCase):
         self.assertTrue(target.exists())
         self.assertEqual(target.read_bytes(), b"secondary-baseline")
 
+    def test_sync_anchor_opponent_pool_preserves_anchor_in_controlled_observation(self):
+        logger, _ = self.make_logger()
+        source = Path(self.tempdir.name) / "hextitan_v2_rl.onnx"
+        source.write_bytes(b"secondary-baseline")
+        pool_dir = Path(self.tempdir.name) / "opponent_pool"
+        target = pool_dir / "anchor_v2_rl.onnx"
+        pool_dir.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"fixed-anchor")
+
+        with (
+            mock.patch.dict(semi_auto_trainer.os.environ, {"HEXTITAN_CONTROLLED_OBSERVATION": "1"}),
+            mock.patch.object(semi_auto_trainer, "SECONDARY_BASELINE_ONNX", str(source)),
+            mock.patch.object(semi_auto_trainer, "SECONDARY_POOL_ANCHOR_ONNX", str(target)),
+            mock.patch.object(semi_auto_trainer, "OPPONENT_POOL_DIR", str(pool_dir)),
+        ):
+            semi_auto_trainer.sync_anchor_opponent_pool(logger)
+
+        self.assertEqual(target.read_bytes(), b"fixed-anchor")
+
     def test_step_evaluate_and_update_skips_gate_when_smoke_fails(self):
         logger, _ = self.make_logger()
         smoke_path = str(Path(self.tempdir.name) / "smoke.json")
@@ -82,6 +101,10 @@ class SemiAutoTrainerTests(unittest.TestCase):
             mock.patch.object(semi_auto_trainer, "BACKUP_DIR", self.tempdir.name),
             mock.patch.object(semi_auto_trainer, "MODELS_DIR", self.tempdir.name),
             mock.patch.object(semi_auto_trainer, "resolve_engine_executable", return_value="arena.exe"),
+            mock.patch(
+                "trainer_runtime.file_sha256",
+                side_effect=["hash-anchor", "hash-candidate", "hash-anchor", "hash-candidate"],
+            ),
             mock.patch.object(
                 semi_auto_trainer,
                 "run_logged_arena_command",
@@ -148,6 +171,10 @@ class SemiAutoTrainerTests(unittest.TestCase):
             mock.patch.object(semi_auto_trainer, "BACKUP_DIR", self.tempdir.name),
             mock.patch.object(semi_auto_trainer, "MODELS_DIR", self.tempdir.name),
             mock.patch.object(semi_auto_trainer, "resolve_engine_executable", return_value="arena.exe"),
+            mock.patch(
+                "trainer_runtime.file_sha256",
+                side_effect=["hash-anchor", "hash-candidate", "hash-anchor", "hash-candidate"],
+            ),
             mock.patch.object(
                 semi_auto_trainer,
                 "run_logged_arena_command",

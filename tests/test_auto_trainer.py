@@ -306,6 +306,28 @@ class AutoTrainerTests(unittest.TestCase):
             with self.assertRaisesRegex(FileNotFoundError, "Primary baseline not found"):
                 auto_trainer.validate_startup_requirements(logger)
 
+    def test_sync_anchor_opponent_pool_preserves_anchor_in_controlled_observation(self):
+        logger, _ = self.make_logger()
+        source = Path(self.tempdir.name) / "hextitan_v2_rl.onnx"
+        pool_dir = Path(self.tempdir.name) / "opponent_pool"
+        target = pool_dir / "anchor_v2_rl.onnx"
+        primary = pool_dir / "accepted_iter_10021.onnx"
+        pool_dir.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"current-best")
+        target.write_bytes(b"fixed-anchor")
+        primary.write_bytes(b"primary")
+
+        with (
+            mock.patch.dict(auto_trainer.os.environ, {"HEXTITAN_CONTROLLED_OBSERVATION": "1"}),
+            mock.patch.object(auto_trainer, "SECONDARY_BASELINE_ONNX", str(source)),
+            mock.patch.object(auto_trainer, "SECONDARY_POOL_ANCHOR_ONNX", str(target)),
+            mock.patch.object(auto_trainer, "PRIMARY_BASELINE_ONNX", str(primary)),
+            mock.patch.object(auto_trainer, "OPPONENT_POOL_DIR", str(pool_dir)),
+        ):
+            auto_trainer.sync_anchor_opponent_pool(logger)
+
+        self.assertEqual(target.read_bytes(), b"fixed-anchor")
+
     def test_validate_startup_requirements_requires_anchor_even_when_best_onnx_exists(self):
         logger, _ = self.make_logger()
         archive_dir = Path(self.tempdir.name) / "archive"

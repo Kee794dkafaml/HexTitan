@@ -292,6 +292,18 @@ def update_opponent_pool(iteration, log):
 
 def sync_anchor_opponent_pool(log):
     """Refresh the stable v2 anchor used for future self-play and trend Arenas."""
+    if os.getenv("HEXTITAN_CONTROLLED_OBSERVATION") == "1":
+        if not os.path.exists(SECONDARY_POOL_ANCHOR_ONNX):
+            raise FileNotFoundError(
+                "Controlled observation requires a fixed secondary anchor: "
+                f"{SECONDARY_POOL_ANCHOR_ONNX}"
+            )
+        log.info(
+            "Controlled observation: preserving fixed opponent-pool anchor "
+            f"{SECONDARY_POOL_ANCHOR_ONNX}"
+        )
+        return
+
     if not os.path.exists(SECONDARY_BASELINE_ONNX):
         log.warning(
             "Skip v2 anchor sync: secondary baseline not found at "

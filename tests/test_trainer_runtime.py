@@ -144,6 +144,108 @@ class RunLoggedArenaCommandTests(unittest.TestCase):
         self.assertEqual(persisted["status"], "SKIPPED_BY_SMOKE")
         self.assertEqual(persisted["stage_label"], "gate_10021")
 
+    def test_evaluate_staged_candidate_fails_before_trend_when_anchor_matches_candidate(self):
+        logger, _ = self.make_logger()
+        archive_dir = Path(self.tempdir.name) / "archive"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        primary = Path(self.tempdir.name) / "accepted_iter_10021.onnx"
+        anchor = Path(self.tempdir.name) / "anchor_v2_rl.onnx"
+        candidate = Path(self.tempdir.name) / "hextitan_v2_rl.onnx"
+        primary.write_bytes(b"primary")
+        anchor.write_bytes(b"same-model")
+        candidate.write_bytes(b"same-model")
+        called_labels = []
+
+        def fake_stage(**kwargs):
+            called_labels.append(kwargs["label"])
+            return {
+                "accepted": False,
+                "result_found": True,
+                "result_path": str(archive_dir / f"{kwargs['label']}.json"),
+                "status": "COMPLETED",
+            }
+
+        with self.assertRaisesRegex(RuntimeError, "anchor matches candidate"):
+            trainer_runtime.evaluate_staged_candidate(
+                archive_dir=str(archive_dir),
+                iteration=10027,
+                primary_baseline=str(primary),
+                secondary_anchor=str(anchor),
+                candidate_model=str(candidate),
+                smoke_num_games=20,
+                smoke_accept_threshold=0.65,
+                gate_num_games=100,
+                gate_accept_threshold=0.55,
+                trend_num_games=20,
+                trend_accept_threshold=0.55,
+                log=logger,
+                run_arena_stage_fn=fake_stage,
+                write_skipped_result_fn=lambda path, **payload: {
+                    **payload,
+                    "accepted": False,
+                    "result_path": path,
+                    "status": "SKIPPED_BY_SMOKE",
+                },
+            )
+
+        self.assertEqual(called_labels, ["smoke_10021"])
+
+    def test_evaluate_staged_candidate_records_trend_model_hashes(self):
+        logger, _ = self.make_logger()
+        archive_dir = Path(self.tempdir.name) / "archive"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        primary = Path(self.tempdir.name) / "accepted_iter_10021.onnx"
+        anchor = Path(self.tempdir.name) / "anchor_v2_rl.onnx"
+        candidate = Path(self.tempdir.name) / "hextitan_v2_rl.onnx"
+        primary.write_bytes(b"primary")
+        anchor.write_bytes(b"fixed-anchor")
+        candidate.write_bytes(b"candidate")
+        trend_path = archive_dir / "arena_result_iter_10027_trend_v2.json"
+
+        def fake_stage(**kwargs):
+            result_path = archive_dir / f"arena_result_iter_10027_{kwargs['label']}.json"
+            result = {
+                "accepted": kwargs["label"] == "smoke_10021",
+                "result_found": True,
+                "result_path": str(result_path),
+                "stage_label": kwargs["label"],
+                "status": "COMPLETED",
+            }
+            result_path.write_text(json.dumps(result), encoding="utf-8")
+            return result
+
+        result = trainer_runtime.evaluate_staged_candidate(
+            archive_dir=str(archive_dir),
+            iteration=10027,
+            primary_baseline=str(primary),
+            secondary_anchor=str(anchor),
+            candidate_model=str(candidate),
+            smoke_num_games=20,
+            smoke_accept_threshold=0.65,
+            gate_num_games=100,
+            gate_accept_threshold=0.55,
+            trend_num_games=20,
+            trend_accept_threshold=0.55,
+            log=logger,
+            run_arena_stage_fn=fake_stage,
+        )
+
+        trend = result["trend_result"]
+        self.assertTrue(trend["trend_anchor_hash_stable"])
+        self.assertNotEqual(
+            trend["trend_anchor_sha256_before"],
+            trend["trend_candidate_sha256_before"],
+        )
+        persisted = json.loads(trend_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            persisted["trend_anchor_sha256_before"],
+            trend["trend_anchor_sha256_before"],
+        )
+        self.assertEqual(
+            persisted["trend_anchor_sha256_after"],
+            trend["trend_anchor_sha256_after"],
+        )
+
     def test_build_iteration_summary_path_uses_stable_name(self):
         archive_dir = Path(self.tempdir.name) / "archive"
 

@@ -3,6 +3,7 @@ Shared runtime helpers for HexTitan training orchestrators.
 """
 
 import json
+import hashlib
 import os
 import re
 import subprocess
@@ -227,6 +228,15 @@ def write_json_atomic(path: str, payload: dict) -> None:
         json.dump(payload, handle, indent=2, sort_keys=True)
         handle.write("\n")
     os.replace(temp_path, path)
+
+
+def file_sha256(path: str) -> str:
+    """Return the SHA256 digest for a model or runtime artifact."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def build_arena_result_path(
@@ -569,6 +579,19 @@ def evaluate_staged_candidate(
         )
         accepted = False
 
+    trend_anchor_sha256_before = file_sha256(secondary_anchor)
+    trend_candidate_sha256_before = file_sha256(candidate_model)
+    log.info(
+        "Trend Arena model hashes before: "
+        f"anchor={trend_anchor_sha256_before} "
+        f"candidate={trend_candidate_sha256_before}"
+    )
+    if trend_anchor_sha256_before == trend_candidate_sha256_before:
+        raise RuntimeError(
+            "Refusing to run trend_v2: secondary anchor matches candidate model. "
+            f"anchor={secondary_anchor} candidate={candidate_model}"
+        )
+
     trend_result = run_arena_stage_fn(
         archive_dir=archive_dir,
         iteration=iteration,
@@ -579,6 +602,31 @@ def evaluate_staged_candidate(
         accept_threshold=trend_accept_threshold,
         log=log,
     )
+    trend_anchor_sha256_after = file_sha256(secondary_anchor)
+    trend_candidate_sha256_after = file_sha256(candidate_model)
+    log.info(
+        "Trend Arena model hashes after : "
+        f"anchor={trend_anchor_sha256_after} "
+        f"candidate={trend_candidate_sha256_after}"
+    )
+    trend_result.update(
+        {
+            "trend_anchor_hash_stable": (
+                trend_anchor_sha256_before == trend_anchor_sha256_after
+            ),
+            "trend_anchor_sha256_after": trend_anchor_sha256_after,
+            "trend_anchor_sha256_before": trend_anchor_sha256_before,
+            "trend_candidate_sha256_after": trend_candidate_sha256_after,
+            "trend_candidate_sha256_before": trend_candidate_sha256_before,
+        }
+    )
+    if trend_result.get("result_path"):
+        write_json_atomic(trend_result["result_path"], trend_result)
+    if trend_anchor_sha256_before != trend_anchor_sha256_after:
+        raise RuntimeError(
+            "trend_v2 anchor changed during evaluation. "
+            f"before={trend_anchor_sha256_before} after={trend_anchor_sha256_after}"
+        )
 
     return {
         "accepted": accepted,
