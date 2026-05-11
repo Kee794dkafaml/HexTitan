@@ -197,11 +197,8 @@ static std::vector<std::filesystem::path> buildModelCandidates(int argc, char** 
     addModelCandidate(candidates, exeDir / "Models" / modelName);
     addModelCandidate(candidates, cwd / modelName);
     addModelCandidate(candidates, cwd / "Models" / modelName);
-    addModelCandidate(candidates, cwd / "Training" / "models" / modelName);
     addModelCandidate(candidates, cwd / ".." / "Models" / modelName);
     addModelCandidate(candidates, cwd / ".." / ".." / "Models" / modelName);
-    addModelCandidate(candidates, cwd / ".." / "Training" / "models" / modelName);
-    addModelCandidate(candidates, cwd / ".." / ".." / "Training" / "models" / modelName);
 
     return candidates;
 }

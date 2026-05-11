@@ -1,81 +1,83 @@
 # HexTitan 比赛版 Windows 部署说明
 
-## 这个分支包含什么
+## 包内容
 
-- `Engine/`：C++20 GUI 对弈程序源码。
-- `external/`：已 vendored 的 GLFW、GLAD、ImGui，离线可用。
-- `Models/hextitan_v2_rl.onnx`：最终比赛模型。
-- `scripts/Setup-CompetitionWindows.ps1`：下载 ONNX Runtime、配置并编译。
-- `scripts/Run-CompetitionWindows.ps1`：构建缺失时自动构建，然后启动程序。
+- `Engine/`：比赛 GUI 程序源码；默认只配置 `HexTitan.exe`。
+- `external/`：构建 GUI 所需的 GLFW、GLAD、ImGui 本地源码。
+- `Models/hextitan_v2_rl.onnx`：唯一正式模型位置。
+- `scripts/Setup-CompetitionWindows.ps1`：下载 ONNX Runtime GPU 1.23.2、配置 CMake、编译 Release。
+- `scripts/Run-CompetitionWindows.ps1`：启动程序；缺少可执行文件时会先调用 setup。
+- `scripts/Make-CompetitionZip.ps1`：生成干净比赛包 `dist\HexTitan-competition-windows.zip`。
 
-这个分支不包含 `Training/data/`、`Training/models/*.pth`、自对弈棋谱、历史 replay。比赛机器用不上那些东西，带过去就是负重训练，没必要。
+比赛分支不需要也不携带 `Training/`、训练棋谱、自对弈 replay、memmap、`.pth` checkpoint、Python 训练脚本。把那些玩意儿带到比赛机上，除了把硬盘当沙袋练，没啥正经用。
 
-## 环境清单
+## 环境要求
 
 1. Windows 10/11 x64。
-2. NVIDIA 显卡驱动，RTX 4060 机器上先确认：
+2. NVIDIA 驱动正常：
 
    ```powershell
    nvidia-smi
    ```
 
-3. Visual Studio 2022/2026 或 Build Tools，安装组件：
+3. Visual Studio 2022/2026 或 Build Tools，安装：
    - Desktop development with C++
    - MSVC x64 toolset
    - Windows 10/11 SDK
    - C++ CMake tools for Windows
 
-4. PowerShell：
-   - 推荐 PowerShell 7：`pwsh`
-   - Windows PowerShell 5.1 也能跑脚本
+4. PowerShell 7 推荐，Windows PowerShell 5.1 也可。
+5. CUDA/cuDNN：
+   - CUDA 12.x
+   - cuDNN 9.x
+   - 以下 DLL 必须能在 `PATH` 里找到：
 
-5. ONNX Runtime：
-   - 脚本默认下载 `onnxruntime-win-x64-gpu-1.23.2.zip`
-   - 下载地址：`https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-win-x64-gpu-1.23.2.zip`
-   - 解压目标：`Engine/libs/onnxruntime`
+     ```powershell
+     where.exe cudart64_12.dll
+     where.exe cublas64_12.dll
+     where.exe cublasLt64_12.dll
+     where.exe cudnn64_9.dll
+     ```
 
-6. CUDA/cuDNN：
-   - GPU 推理建议安装 CUDA 12.x runtime/toolkit 与 cuDNN 9.x。
-   - 确保这些 DLL 能在 `PATH` 里找到：`cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_12.dll`、`cudnn64_9.dll`。
-   - 如果 CUDA provider 初始化失败，程序会尝试 CPU fallback；但比赛机器是 4060，别拿 CPU fallback 当正经方案，太慢，纯属给自己找刺激。
+程序会尝试 CUDA provider；如果 CUDA 初始化失败，会 fallback 到 CPU，但比赛机是 4060，CPU fallback 只适合排错，不适合正式对局。
 
-## Git 下载方式
+## 下载
+
+Git：
 
 ```powershell
 git clone -b codex/portable-competition-windows https://github.com/Kee794dkafaml/HexTitan.git
 cd HexTitan
 ```
 
-## ZIP 下载方式
-
-浏览器打开：
+浏览器 ZIP：
 
 ```text
 https://github.com/Kee794dkafaml/HexTitan/archive/refs/heads/codex/portable-competition-windows.zip
 ```
 
-解压后进入目录。
+如果使用 release asset，优先下载 `HexTitan-competition-windows.zip`，它比 GitHub 源码 ZIP 更干净。
 
-## 一键准备并编译
+## 编译
 
 ```powershell
 pwsh -ExecutionPolicy Bypass -File .\scripts\Setup-CompetitionWindows.ps1
 ```
 
-脚本会做这些事：
+setup 脚本会：
 
-- 检查 `Models/hextitan_v2_rl.onnx` 是否存在。
-- 查找 `cmake.exe`；优先使用 PATH，其次找 Visual Studio 自带 CMake。
-- 自动选择 `Visual Studio 18 2026` 或 `Visual Studio 17 2022` 生成器。
-- 下载并解压 ONNX Runtime GPU。
-- 执行：
+- 检查 `Models\hextitan_v2_rl.onnx`。
+- 自动查找 `cmake.exe`，优先 PATH，其次 Visual Studio 自带 CMake。
+- 自动选择 `Visual Studio 18 2026` 或 `Visual Studio 17 2022`。
+- 下载 `onnxruntime-win-x64-gpu-1.23.2.zip` 到 `Engine\libs\onnxruntime`。
+- 编译 `Release` 版 `HexTitan`。
+- 把运行需要的 DLL 复制到 `build-vs\bin\Release\`：
+  - `onnxruntime.dll`
+  - `onnxruntime_providers_cuda.dll`
+  - `onnxruntime_providers_shared.dll`
+- 把 `Models\hextitan_v2_rl.onnx` 复制到 exe 同目录。
 
-  ```powershell
-  cmake -S Engine -B build-vs -G "<Visual Studio Generator>" -A x64
-  cmake --build build-vs --config Release --target HexTitan
-  ```
-
-生成程序通常在：
+生成路径：
 
 ```text
 build-vs\bin\Release\HexTitan.exe
@@ -87,36 +89,49 @@ build-vs\bin\Release\HexTitan.exe
 pwsh -ExecutionPolicy Bypass -File .\scripts\Run-CompetitionWindows.ps1
 ```
 
-也可以手动运行：
+手动运行也可以：
 
 ```powershell
 .\build-vs\bin\Release\HexTitan.exe --model .\Models\hextitan_v2_rl.onnx
 ```
 
-程序查找模型的顺序包含：
+模型查找顺序：
 
 - `--model <path>`
-- 环境变量 `HEXTITAN_MODEL_PATH`
+- `HEXTITAN_MODEL_PATH`
 - `HexTitan.exe` 同目录
-- 仓库根目录 `Models/hextitan_v2_rl.onnx`
-- 兼容旧训练目录 `Training/models/hextitan_v2_rl.onnx`
+- `HexTitan.exe` 同目录的 `Models\`
+- 当前目录的 `Models\`
+- 上级目录的 `Models\`
+
+## 生成干净比赛 ZIP
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File .\scripts\Make-CompetitionZip.ps1
+```
+
+输出：
+
+```text
+dist\HexTitan-competition-windows.zip
+```
+
+这个 ZIP 不包含：
+
+- `Training/`
+- `build-vs/`
+- `.git/`
+- `Engine/libs/onnxruntime/`
+- replay、棋谱、`.pth`、缓存、临时输出
 
 ## 常见问题
 
 ### 找不到 CMake
 
-安装 Visual Studio Build Tools，并确认 C++ CMake tools 已勾选。也可以手动传路径：
+安装 VS Build Tools 的 C++ CMake tools，或指定路径：
 
 ```powershell
 pwsh -ExecutionPolicy Bypass -File .\scripts\Setup-CompetitionWindows.ps1 -CMakePath "C:\Path\To\cmake.exe"
-```
-
-### CMake 生成器不匹配
-
-手动指定：
-
-```powershell
-pwsh -ExecutionPolicy Bypass -File .\scripts\Setup-CompetitionWindows.ps1 -Generator "Visual Studio 17 2022"
 ```
 
 ### ONNX Runtime 下载失败
@@ -127,17 +142,15 @@ pwsh -ExecutionPolicy Bypass -File .\scripts\Setup-CompetitionWindows.ps1 -Gener
 https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-win-x64-gpu-1.23.2.zip
 ```
 
-把压缩包内的 `onnxruntime-win-x64-gpu-1.23.2` 文件夹解压为：
+解压为：
 
 ```text
 Engine\libs\onnxruntime
 ```
 
-再重新运行 setup 脚本。
+### CUDA/cuDNN 找不到
 
-### GPU provider 报 CUDA/cuDNN 相关错误
-
-先检查：
+先执行：
 
 ```powershell
 nvidia-smi
@@ -147,4 +160,4 @@ where.exe cublasLt64_12.dll
 where.exe cudnn64_9.dll
 ```
 
-缺哪个补哪个，通常是 CUDA 12.x 或 cuDNN 9.x 没装，或者 `PATH` 没配好。
+缺失 DLL 就安装 CUDA 12.x、cuDNN 9.x，或把对应 `bin` 目录加到 `PATH`。

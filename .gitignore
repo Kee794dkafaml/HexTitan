@@ -9,6 +9,7 @@
 .codex_tmp/
 .worktrees/
 *.log
+imgui.ini
 Thumbs.db
 Desktop.ini
 
@@ -42,6 +43,7 @@ Training/models/
 *.jsonl
 *.gz
 *.zip
+dist/*.zip
 # Build directories
 build/
 build-vs/

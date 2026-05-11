@@ -189,7 +189,7 @@ Ensure-OnnxRuntime -Version $OrtVersion
 Write-GpuRuntimeWarning
 
 if (-not $SkipBuild) {
-    & $cmakeExe -S (Join-Path $RepoRoot "Engine") -B $BuildDir -G $resolvedGenerator -A $Platform
+    & $cmakeExe -S (Join-Path $RepoRoot "Engine") -B $BuildDir -G $resolvedGenerator -A $Platform -DHEXTITAN_BUILD_EXTRA_TOOLS=OFF
     if ($LASTEXITCODE -ne 0) {
         throw "CMake configure failed with exit code $LASTEXITCODE"
     }

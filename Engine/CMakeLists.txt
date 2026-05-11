@@ -15,6 +15,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(HEXTITAN_BUILD_EXTRA_TOOLS "Build self-play, arena, and engine test targets" OFF)
+
 # Output Directory
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
@@ -23,7 +25,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # =============================================================================
 # ONNX Runtime Configuration
 # =============================================================================
-set(ONNX_ROOT ${CMAKE_SOURCE_DIR}/libs/onnxruntime)
+set(ONNX_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/libs/onnxruntime)
 
 if(NOT EXISTS ${ONNX_ROOT})
     message(FATAL_ERROR "ONNX Runtime not found at: ${ONNX_ROOT}")
@@ -36,7 +38,7 @@ link_directories(${ONNX_ROOT}/lib)
 # =============================================================================
 # Dependencies from local vendored sources (no network access required)
 # =============================================================================
-set(HEX_EXTERNAL_DIR ${CMAKE_SOURCE_DIR}/../external)
+set(HEX_EXTERNAL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../external)
 set(GLFW_SOURCE_DIR ${HEX_EXTERNAL_DIR}/glfw)
 set(GLAD_SOURCE_DIR ${HEX_EXTERNAL_DIR}/glad)
 set(IMGUI_SOURCE_DIR ${HEX_EXTERNAL_DIR}/imgui)
@@ -96,7 +98,7 @@ add_executable(HexTitan
 )
 
 target_include_directories(HexTitan PRIVATE
-    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${ONNX_ROOT}/include
 )
 
@@ -138,7 +140,7 @@ add_custom_command(TARGET HexTitan POST_BUILD
 )
 
 set(HEXTITAN_COMPETITION_MODEL
-    "${CMAKE_SOURCE_DIR}/../Models/hextitan_v2_rl.onnx")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../Models/hextitan_v2_rl.onnx")
 
 if(EXISTS "${HEXTITAN_COMPETITION_MODEL}")
     add_custom_command(TARGET HexTitan POST_BUILD
@@ -153,95 +155,97 @@ else()
         "HexTitan can still run if you pass --model <path> or set HEXTITAN_MODEL_PATH.")
 endif()
 
-# =============================================================================
-# Self-Play Executable (headless, no GUI dependencies)
-# =============================================================================
-add_executable(HexTitan_SelfPlay
-    src/main_selfplay.cpp
-    src/inference/NeuralNet.cpp
-)
+if(HEXTITAN_BUILD_EXTRA_TOOLS)
+    # =========================================================================
+    # Self-Play Executable (headless, no GUI dependencies)
+    # =========================================================================
+    add_executable(HexTitan_SelfPlay
+        src/main_selfplay.cpp
+        src/inference/NeuralNet.cpp
+    )
 
-target_include_directories(HexTitan_SelfPlay PRIVATE
-    ${CMAKE_SOURCE_DIR}/src
-    ${ONNX_ROOT}/include
-)
+    target_include_directories(HexTitan_SelfPlay PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${ONNX_ROOT}/include
+    )
 
-target_link_libraries(HexTitan_SelfPlay PRIVATE
-    onnxruntime
-    onnxruntime_providers_cuda
-)
+    target_link_libraries(HexTitan_SelfPlay PRIVATE
+        onnxruntime
+        onnxruntime_providers_cuda
+    )
 
-if(MSVC)
-    target_compile_options(HexTitan_SelfPlay PRIVATE /W4 /utf-8)
-else()
-    target_compile_options(HexTitan_SelfPlay PRIVATE -Wall -Wextra -Wpedantic)
+    if(MSVC)
+        target_compile_options(HexTitan_SelfPlay PRIVATE /W4 /utf-8)
+    else()
+        target_compile_options(HexTitan_SelfPlay PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_custom_command(TARGET HexTitan_SelfPlay POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${ORT_DLLS}
+            $<TARGET_FILE_DIR:HexTitan_SelfPlay>
+        COMMENT "Copying ONNX Runtime DLLs for SelfPlay..."
+    )
+
+    # =========================================================================
+    # Arena Executable (headless, dual-model evaluation)
+    # =========================================================================
+    add_executable(HexTitan_Arena
+        src/main_arena.cpp
+        src/inference/NeuralNet.cpp
+    )
+
+    target_include_directories(HexTitan_Arena PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${ONNX_ROOT}/include
+    )
+
+    target_link_libraries(HexTitan_Arena PRIVATE
+        onnxruntime
+        onnxruntime_providers_cuda
+    )
+
+    if(MSVC)
+        target_compile_options(HexTitan_Arena PRIVATE /W4 /utf-8)
+    else()
+        target_compile_options(HexTitan_Arena PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_custom_command(TARGET HexTitan_Arena POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${ORT_DLLS}
+            $<TARGET_FILE_DIR:HexTitan_Arena>
+        COMMENT "Copying ONNX Runtime DLLs for Arena..."
+    )
+
+    # =========================================================================
+    # Lightweight Engine Tests (no external test framework)
+    # =========================================================================
+    add_executable(HexTitan_EngineTests
+        tests/test_time_control.cpp
+        src/inference/NeuralNet.cpp
+    )
+
+    target_include_directories(HexTitan_EngineTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${ONNX_ROOT}/include
+    )
+
+    target_link_libraries(HexTitan_EngineTests PRIVATE
+        onnxruntime
+        onnxruntime_providers_cuda
+    )
+
+    if(MSVC)
+        target_compile_options(HexTitan_EngineTests PRIVATE /W4 /utf-8)
+    else()
+        target_compile_options(HexTitan_EngineTests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_custom_command(TARGET HexTitan_EngineTests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${ORT_DLLS}
+            $<TARGET_FILE_DIR:HexTitan_EngineTests>
+        COMMENT "Copying ONNX Runtime DLLs for EngineTests..."
+    )
 endif()
-
-add_custom_command(TARGET HexTitan_SelfPlay POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${ORT_DLLS}
-        $<TARGET_FILE_DIR:HexTitan_SelfPlay>
-    COMMENT "Copying ONNX Runtime DLLs for SelfPlay..."
-)
-
-# =============================================================================
-# Arena Executable (headless, dual-model evaluation)
-# =============================================================================
-add_executable(HexTitan_Arena
-    src/main_arena.cpp
-    src/inference/NeuralNet.cpp
-)
-
-target_include_directories(HexTitan_Arena PRIVATE
-    ${CMAKE_SOURCE_DIR}/src
-    ${ONNX_ROOT}/include
-)
-
-target_link_libraries(HexTitan_Arena PRIVATE
-    onnxruntime
-    onnxruntime_providers_cuda
-)
-
-if(MSVC)
-    target_compile_options(HexTitan_Arena PRIVATE /W4 /utf-8)
-else()
-    target_compile_options(HexTitan_Arena PRIVATE -Wall -Wextra -Wpedantic)
-endif()
-
-add_custom_command(TARGET HexTitan_Arena POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${ORT_DLLS}
-        $<TARGET_FILE_DIR:HexTitan_Arena>
-    COMMENT "Copying ONNX Runtime DLLs for Arena..."
-)
-
-# =============================================================================
-# Lightweight Engine Tests (no external test framework)
-# =============================================================================
-add_executable(HexTitan_EngineTests
-    tests/test_time_control.cpp
-    src/inference/NeuralNet.cpp
-)
-
-target_include_directories(HexTitan_EngineTests PRIVATE
-    ${CMAKE_SOURCE_DIR}/src
-    ${ONNX_ROOT}/include
-)
-
-target_link_libraries(HexTitan_EngineTests PRIVATE
-    onnxruntime
-    onnxruntime_providers_cuda
-)
-
-if(MSVC)
-    target_compile_options(HexTitan_EngineTests PRIVATE /W4 /utf-8)
-else()
-    target_compile_options(HexTitan_EngineTests PRIVATE -Wall -Wextra -Wpedantic)
-endif()
-
-add_custom_command(TARGET HexTitan_EngineTests POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${ORT_DLLS}
-        $<TARGET_FILE_DIR:HexTitan_EngineTests>
-    COMMENT "Copying ONNX Runtime DLLs for EngineTests..."
-)
