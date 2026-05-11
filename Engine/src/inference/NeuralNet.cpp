@@ -13,14 +13,34 @@
 
 namespace hextitan {
 
+namespace {
+
+void configureBaseOptions(Ort::SessionOptions& options) {
+    options.SetIntraOpNumThreads(1);
+    options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+}
+
+Ort::Session createSession(
+        Ort::Env& env,
+        const std::string& modelPath,
+        Ort::SessionOptions& options) {
+#ifdef _WIN32
+    const std::wstring wpath(modelPath.begin(), modelPath.end());
+    return Ort::Session(env, wpath.c_str(), options);
+#else
+    return Ort::Session(env, modelPath.c_str(), options);
+#endif
+}
+
+} // namespace
+
 // ---------------------------------------------------------------------------
 // Constructor
 // ---------------------------------------------------------------------------
 NeuralNet::NeuralNet(const std::string& modelPath)
     : env_(ORT_LOGGING_LEVEL_WARNING, "HexTitan") {
 
-    sessionOptions_.SetIntraOpNumThreads(1);
-    sessionOptions_.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+    configureBaseOptions(sessionOptions_);
 
     // --- Try CUDA first, fall back to CPU --------------------------------
     try {
@@ -35,18 +55,24 @@ NeuralNet::NeuralNet(const std::string& modelPath)
         usingCUDA_ = false;
         // Reset session options to remove the failed provider.
         sessionOptions_ = Ort::SessionOptions{};
-        sessionOptions_.SetIntraOpNumThreads(1);
-        sessionOptions_.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        configureBaseOptions(sessionOptions_);
     }
 
     // --- Create session --------------------------------------------------
-#ifdef _WIN32
-    // On Windows the API expects a wide-char path.
-    const std::wstring wpath(modelPath.begin(), modelPath.end());
-    session_ = Ort::Session(env_, wpath.c_str(), sessionOptions_);
-#else
-    session_ = Ort::Session(env_, modelPath.c_str(), sessionOptions_);
-#endif
+    try {
+        session_ = createSession(env_, modelPath, sessionOptions_);
+    } catch (const Ort::Exception& e) {
+        if (!usingCUDA_) {
+            throw;
+        }
+
+        std::cerr << "[NeuralNet] CUDA session creation failed (" << e.what()
+                  << "). Retrying with CPU provider.\n";
+        usingCUDA_ = false;
+        sessionOptions_ = Ort::SessionOptions{};
+        configureBaseOptions(sessionOptions_);
+        session_ = createSession(env_, modelPath, sessionOptions_);
+    }
 
     // --- Sanity-check the model ------------------------------------------
     const size_t numInputs  = session_.GetInputCount();

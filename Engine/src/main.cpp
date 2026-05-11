@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <iostream>
 #include <cmath>
 #include <future>
@@ -142,7 +143,80 @@ static std::string formatClockMs(int totalMs) {
     return oss.str();
 }
 
-int main() {
+static void addModelCandidate(
+        std::vector<std::filesystem::path>& candidates,
+        const std::filesystem::path& path) {
+    if (!path.empty()) {
+        candidates.push_back(path);
+    }
+}
+
+static std::optional<std::string> readEnvironmentVariable(const char* name) {
+#ifdef _WIN32
+    char* value = nullptr;
+    size_t valueLength = 0;
+    if (_dupenv_s(&value, &valueLength, name) != 0 || value == nullptr) {
+        return std::nullopt;
+    }
+
+    std::string result(value);
+    std::free(value);
+    return result;
+#else
+    if (const char* value = std::getenv(name)) {
+        return std::string(value);
+    }
+    return std::nullopt;
+#endif
+}
+
+static std::vector<std::filesystem::path> buildModelCandidates(int argc, char** argv) {
+    std::vector<std::filesystem::path> candidates;
+    constexpr const char* modelName = "hextitan_v2_rl.onnx";
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i] != nullptr ? argv[i] : "";
+        if (arg == "--model" && i + 1 < argc) {
+            addModelCandidate(candidates, argv[++i]);
+        } else if (arg.rfind("--model=", 0) == 0) {
+            addModelCandidate(candidates, arg.substr(std::string("--model=").size()));
+        }
+    }
+
+    if (const auto envModelPath = readEnvironmentVariable("HEXTITAN_MODEL_PATH")) {
+        addModelCandidate(candidates, *envModelPath);
+    }
+
+    const auto cwd = std::filesystem::current_path();
+    std::filesystem::path exeDir;
+    if (argc > 0 && argv[0] != nullptr && argv[0][0] != '\0') {
+        exeDir = std::filesystem::absolute(argv[0]).parent_path();
+    }
+
+    addModelCandidate(candidates, exeDir / modelName);
+    addModelCandidate(candidates, exeDir / "Models" / modelName);
+    addModelCandidate(candidates, cwd / modelName);
+    addModelCandidate(candidates, cwd / "Models" / modelName);
+    addModelCandidate(candidates, cwd / "Training" / "models" / modelName);
+    addModelCandidate(candidates, cwd / ".." / "Models" / modelName);
+    addModelCandidate(candidates, cwd / ".." / ".." / "Models" / modelName);
+    addModelCandidate(candidates, cwd / ".." / "Training" / "models" / modelName);
+    addModelCandidate(candidates, cwd / ".." / ".." / "Training" / "models" / modelName);
+
+    return candidates;
+}
+
+static std::optional<std::filesystem::path> resolveModelPath(
+        const std::vector<std::filesystem::path>& candidatePaths) {
+    for (const auto& path : candidatePaths) {
+        if (std::filesystem::exists(path)) {
+            return std::filesystem::absolute(path);
+        }
+    }
+    return std::nullopt;
+}
+
+int main(int argc, char** argv) {
     // Initialize GLFW
     glfwSetErrorCallback(glfwErrorCallback);
     if (!glfwInit()) {
@@ -284,31 +358,20 @@ int main() {
     // =========================================================================
     std::unique_ptr<hextitan::NeuralNet> brain;
     {
-        const std::vector<std::string> candidatePaths = {
-            "hextitan_v2_rl.onnx",
-            "../../Training/models/hextitan_v2_rl.onnx",
-            "../../../Training/models/hextitan_v2_rl.onnx",
-            "D:/Dev/Code/HexTitan/Training/models/hextitan_v2_rl.onnx",
-        };
+        const auto candidatePaths = buildModelCandidates(argc, argv);
+        const auto resolvedPath = resolveModelPath(candidatePaths);
 
-        std::string resolvedPath;
-        for (const auto& path : candidatePaths) {
-            if (std::filesystem::exists(path)) {
-                resolvedPath = path;
-                break;
-            }
-        }
-
-        if (resolvedPath.empty()) {
+        if (!resolvedPath.has_value()) {
             std::cerr << "[Main] CRITICAL WARNING: Could not find ONNX model in any of the following paths:" << std::endl;
             for (const auto& path : candidatePaths) {
-                std::cerr << "  - " << path << std::endl;
+                std::cerr << "  - " << path.string() << std::endl;
             }
-            std::cerr << "[Main] AI WILL NOT WORK. Place hextitan_v2_rl.onnx in one of the above locations." << std::endl;
+            std::cerr << "[Main] AI WILL NOT WORK. Place hextitan_v2_rl.onnx next to the executable, "
+                         "under Models, or pass --model <path>." << std::endl;
         } else {
             try {
-                std::cout << "[Main] Found model at: " << resolvedPath << std::endl;
-                brain = std::make_unique<hextitan::NeuralNet>(resolvedPath);
+                std::cout << "[Main] Found model at: " << resolvedPath->string() << std::endl;
+                brain = std::make_unique<hextitan::NeuralNet>(resolvedPath->string());
 
                 // Sanity check: run a dummy inference
                 std::vector<float> dummyInput(3 * 11 * 11, 0.0f);

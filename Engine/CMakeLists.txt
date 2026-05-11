@@ -137,6 +137,22 @@ add_custom_command(TARGET HexTitan POST_BUILD
     COMMENT "Copying ONNX Runtime DLLs to output directory..."
 )
 
+set(HEXTITAN_COMPETITION_MODEL
+    "${CMAKE_SOURCE_DIR}/../Models/hextitan_v2_rl.onnx")
+
+if(EXISTS "${HEXTITAN_COMPETITION_MODEL}")
+    add_custom_command(TARGET HexTitan POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${HEXTITAN_COMPETITION_MODEL}"
+            $<TARGET_FILE_DIR:HexTitan>
+        COMMENT "Copying HexTitan competition model to output directory..."
+    )
+else()
+    message(WARNING
+        "Competition model not found at ${HEXTITAN_COMPETITION_MODEL}. "
+        "HexTitan can still run if you pass --model <path> or set HEXTITAN_MODEL_PATH.")
+endif()
+
 # =============================================================================
 # Self-Play Executable (headless, no GUI dependencies)
 # =============================================================================
