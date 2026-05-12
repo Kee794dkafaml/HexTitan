@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cmath>
 #include <iostream>
 #include <numeric>
@@ -18,6 +19,23 @@ namespace {
 void configureBaseOptions(Ort::SessionOptions& options) {
     options.SetIntraOpNumThreads(1);
     options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+}
+
+bool allowCpuFallback() {
+#ifdef _WIN32
+    char* value = nullptr;
+    size_t valueSize = 0;
+    if (_dupenv_s(&value, &valueSize, "HEXTITAN_ALLOW_CPU_FALLBACK") != 0 || !value) {
+        return false;
+    }
+
+    const bool allowed = std::string(value) == "1";
+    std::free(value);
+    return allowed;
+#else
+    const char* raw = std::getenv("HEXTITAN_ALLOW_CPU_FALLBACK");
+    return raw && std::string(raw) == "1";
+#endif
 }
 
 Ort::Session createSession(
@@ -41,8 +59,9 @@ NeuralNet::NeuralNet(const std::string& modelPath)
     : env_(ORT_LOGGING_LEVEL_WARNING, "HexTitan") {
 
     configureBaseOptions(sessionOptions_);
+    const bool cpuFallbackAllowed = allowCpuFallback();
 
-    // --- Try CUDA first, fall back to CPU --------------------------------
+    // --- Try CUDA first ---------------------------------------------------
     try {
         OrtCUDAProviderOptions cudaOpts{};
         cudaOpts.device_id = 0;
@@ -50,6 +69,14 @@ NeuralNet::NeuralNet(const std::string& modelPath)
         usingCUDA_ = true;
         std::cout << "[NeuralNet] CUDA execution provider enabled.\n";
     } catch (const Ort::Exception& e) {
+        if (!cpuFallbackAllowed) {
+            throw std::runtime_error(
+                std::string("[NeuralNet] CUDA provider unavailable and CPU fallback is disabled: ") +
+                e.what() +
+                ". Fix the CUDA/cuDNN/ONNX Runtime GPU dependency versions, or set "
+                "HEXTITAN_ALLOW_CPU_FALLBACK=1 for diagnostics only.");
+        }
+
         std::cerr << "[NeuralNet] CUDA provider unavailable (" << e.what()
                   << "). Falling back to CPU.\n";
         usingCUDA_ = false;
@@ -64,6 +91,14 @@ NeuralNet::NeuralNet(const std::string& modelPath)
     } catch (const Ort::Exception& e) {
         if (!usingCUDA_) {
             throw;
+        }
+
+        if (!cpuFallbackAllowed) {
+            throw std::runtime_error(
+                std::string("[NeuralNet] CUDA session creation failed and CPU fallback is disabled: ") +
+                e.what() +
+                ". Fix the CUDA/cuDNN/ONNX Runtime GPU dependency versions, or set "
+                "HEXTITAN_ALLOW_CPU_FALLBACK=1 for diagnostics only.");
         }
 
         std::cerr << "[NeuralNet] CUDA session creation failed (" << e.what()

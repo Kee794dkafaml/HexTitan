@@ -15,6 +15,42 @@ if (-not $BuildDir) {
     $BuildDir = Join-Path $RepoRoot "build-vs"
 }
 
+function Get-DllOnPath {
+    param([string]$DllName)
+
+    foreach ($entry in ($env:PATH -split [System.IO.Path]::PathSeparator)) {
+        if (-not $entry) {
+            continue
+        }
+        $candidate = Join-Path $entry $DllName
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+    return $null
+}
+
+function Assert-GpuRuntimeDlls {
+    $requiredDlls = @(
+        "cudart64_12.dll",
+        "cublas64_12.dll",
+        "cublasLt64_12.dll",
+        "cufft64_11.dll",
+        "cudnn64_9.dll"
+    )
+
+    $missing = @()
+    foreach ($dll in $requiredDlls) {
+        if (-not (Get-DllOnPath $dll)) {
+            $missing += $dll
+        }
+    }
+
+    if ($missing.Count -gt 0) {
+        throw "Missing CUDA/cuDNN DLLs on PATH: $($missing -join ', '). This competition build requires CUDA Toolkit 12.6 + cuDNN 9.18.1 and will not silently fall back to CPU."
+    }
+}
+
 $exeCandidates = @(
     (Join-Path $BuildDir "bin\$Configuration\HexTitan.exe"),
     (Join-Path $BuildDir "bin\HexTitan.exe")
@@ -44,6 +80,8 @@ $args = @()
 if ($ModelPath) {
     $args += @("--model", $ModelPath)
 }
+
+Assert-GpuRuntimeDlls
 
 Push-Location $RepoRoot
 try {

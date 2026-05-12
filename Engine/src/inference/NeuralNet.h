@@ -32,7 +32,7 @@ struct NeuralNetOutput {
 class NeuralNet {
 public:
     /// Construct from a path to an .onnx model file.
-    /// Attempts to use the CUDA execution provider first; falls back to CPU.
+    /// Requires CUDA by default; set HEXTITAN_ALLOW_CPU_FALLBACK=1 to allow CPU.
     explicit NeuralNet(const std::string& modelPath);
 
     ~NeuralNet() = default;
