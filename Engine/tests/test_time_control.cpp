@@ -204,6 +204,24 @@ void testTimedSearchReturnsImmediatelyWhenCancellationIsRequested()
            "pre-cancelled timed search should not run any simulations");
 }
 
+void testEvaluationSearchReturnsSingleLegalMoveWithoutNoisePath()
+{
+    constexpr int kOnlyMove = 42;
+
+    HexTitan::HexBoard board;
+    fillBoardExcept(board, kOnlyMove);
+
+    const auto result = HexTitan::MCTS::runEvaluationSearch(
+        board, nullptr, 400, 4, 8);
+
+    expect(result.selectedMove == kOnlyMove,
+           "evaluation search should return the only legal move immediately");
+    expect(result.policyDistribution.size() == HexTitan::NUM_CELLS,
+           "evaluation search should return a full policy vector");
+    expect(result.policyDistribution[kOnlyMove] == 1.0f,
+           "single legal move evaluation policy should be deterministic");
+}
+
 } // namespace
 
 int main()
@@ -222,6 +240,7 @@ int main()
         {"timed search falls back when budget is too small", testTimedSearchFallsBackToNearestCenterMoveWhenBudgetIsTooSmall},
         {"timed search fallback breaks ties by lower index", testTimedSearchFallbackBreaksDistanceTiesByLowerCellIndex},
         {"timed search returns immediately when cancellation is requested", testTimedSearchReturnsImmediatelyWhenCancellationIsRequested},
+        {"evaluation search returns single legal move", testEvaluationSearchReturnsSingleLegalMoveWithoutNoisePath},
     };
 
     try {

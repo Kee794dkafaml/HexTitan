@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import textwrap
+import hashlib
 from collections import Counter
 from collections import deque
 from datetime import datetime, timezone
@@ -259,6 +260,122 @@ def write_iteration_summary(
     return result_path
 
 
+def file_sha256(path: str) -> str:
+    """Return a stable content hash for a model/checkpoint file."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def normalize_path(path: str) -> str:
+    """Normalize paths for Windows-safe comparisons."""
+    return os.path.normcase(os.path.abspath(path))
+
+
+def prune_duplicate_model_files(
+    model_paths: list[str],
+    *,
+    protected_paths: list[str] | None = None,
+    log=None,
+) -> list[str]:
+    """
+    Remove duplicate model files by content hash while preserving protected paths.
+
+    Returns the list of removed paths. Missing files are ignored.
+    """
+    protected = {
+        normalize_path(path)
+        for path in (protected_paths or [])
+    }
+    seen_by_hash: dict[str, str] = {}
+    removed: list[str] = []
+
+    for path in model_paths:
+        if not os.path.exists(path):
+            continue
+
+        digest = file_sha256(path)
+        existing = seen_by_hash.get(digest)
+        if existing is None:
+            seen_by_hash[digest] = path
+            continue
+
+        normalized_path = normalize_path(path)
+        normalized_existing = normalize_path(existing)
+
+        if normalized_path in protected:
+            if normalized_existing not in protected and os.path.exists(existing):
+                os.remove(existing)
+                removed.append(existing)
+                if log:
+                    log.info(
+                        "Pruned duplicate model by hash: "
+                        f"{os.path.basename(existing)}"
+                    )
+                seen_by_hash[digest] = path
+            continue
+
+        os.remove(path)
+        removed.append(path)
+        if log:
+            log.info(
+                "Pruned duplicate model by hash: "
+                f"{os.path.basename(path)}"
+            )
+
+    return removed
+
+
+def resolve_training_init_info(
+    log,
+    *,
+    env: dict | None = None,
+    current_checkpoint: str,
+    recovered_checkpoints: list[str],
+    exists_fn=os.path.exists,
+) -> dict:
+    """Resolve the training checkpoint lineage in one shared place."""
+    source_env = os.environ if env is None else env
+    explicit = source_env.get("HEXTITAN_TRAIN_INIT_PTH")
+    if explicit:
+        if exists_fn(explicit):
+            log.info(f"Training init override: {explicit}")
+            return {
+                "source": "explicit_override",
+                "path": explicit,
+                "used_env_var": "HEXTITAN_TRAIN_INIT_PTH",
+            }
+        log.warning(
+            "Requested HEXTITAN_TRAIN_INIT_PTH not found: "
+            f"{explicit}. Falling back to local lineage."
+        )
+
+    if current_checkpoint and exists_fn(current_checkpoint):
+        log.info(f"Current RL training init checkpoint: {current_checkpoint}")
+        return {
+            "source": "current_rl_lineage",
+            "path": current_checkpoint,
+        }
+
+    for candidate in recovered_checkpoints:
+        if exists_fn(candidate):
+            log.info(f"Recovered 10021 training init checkpoint: {candidate}")
+            return {
+                "source": "recovered_10021_lineage",
+                "path": candidate,
+            }
+
+    log.info(
+        "No local RL .pth found. Training will start without an init checkpoint."
+    )
+    return {
+        "source": "fresh_lineage",
+        "path": None,
+    }
+
+
 def write_skipped_arena_result(
     result_path: str,
     *,
@@ -499,11 +616,12 @@ def run_arena_stage(
         f"candidate vs baseline ({num_games} games)..."
     )
     return run_logged_arena_command(
-        [arena_exe, best_model, candidate_model, str(num_games)],
+        [arena_exe, best_model, candidate_model, str(num_games), "--eval-mode"],
         log=log,
         cwd=PROJECT_ROOT,
         result_path=result_path,
         metadata={
+            "arena_mode": "deterministic_eval",
             "arena_exe": arena_exe,
             "best_model": best_model,
             "candidate_model": candidate_model,

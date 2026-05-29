@@ -120,6 +120,45 @@ class RunLoggedArenaCommandTests(unittest.TestCase):
             str(archive_dir / "arena_result_iter_10023_smoke_10021.json"),
         )
 
+    def test_run_arena_stage_requests_deterministic_eval_mode(self):
+        logger, _ = self.make_logger()
+        archive_dir = Path(self.tempdir.name) / "archive"
+        best_model = Path(self.tempdir.name) / "best.onnx"
+        candidate_model = Path(self.tempdir.name) / "candidate.onnx"
+        best_model.write_text("best", encoding="utf-8")
+        candidate_model.write_text("candidate", encoding="utf-8")
+
+        with mock.patch.object(
+            trainer_runtime,
+            "run_logged_arena_command",
+            return_value={"accepted": False, "status": "COMPLETED"},
+        ) as run_command:
+            trainer_runtime.run_arena_stage(
+                archive_dir=str(archive_dir),
+                iteration=10027,
+                label="smoke_10021",
+                best_model=str(best_model),
+                candidate_model=str(candidate_model),
+                num_games=20,
+                accept_threshold=0.65,
+                log=logger,
+                arena_exe="arena.exe",
+            )
+
+        command = run_command.call_args.args[0]
+        self.assertEqual(
+            command,
+            [
+                "arena.exe",
+                str(best_model),
+                str(candidate_model),
+                "20",
+                "--eval-mode",
+            ],
+        )
+        metadata = run_command.call_args.kwargs["metadata"]
+        self.assertEqual(metadata["arena_mode"], "deterministic_eval")
+
     def test_write_skipped_arena_result_persists_skip_metadata(self):
         result_path = Path(self.tempdir.name) / "arena_result_iter_10023_gate_10021.json"
 
@@ -285,6 +324,62 @@ class RunLoggedArenaCommandTests(unittest.TestCase):
         self.assertEqual(err.cwd, trainer_runtime.TRAINING_DIR)
         self.assertEqual(err.python_exe, sys.executable)
         self.assertIn(f"[{script_path.name}] before boom", stream.getvalue())
+
+    def test_resolve_training_init_prefers_current_lineage_before_recovered_10021(self):
+        logger, _ = self.make_logger()
+        current = Path(self.tempdir.name) / "best_model_rl.pth"
+        recovered = Path(self.tempdir.name) / "accepted_iter_10021.pth"
+        current.write_text("current", encoding="utf-8")
+        recovered.write_text("10021", encoding="utf-8")
+
+        info = trainer_runtime.resolve_training_init_info(
+            logger,
+            env={},
+            current_checkpoint=str(current),
+            recovered_checkpoints=[str(recovered)],
+        )
+
+        self.assertEqual(info["source"], "current_rl_lineage")
+        self.assertEqual(info["path"], str(current))
+
+    def test_resolve_training_init_honors_explicit_override(self):
+        logger, _ = self.make_logger()
+        explicit = Path(self.tempdir.name) / "override.pth"
+        current = Path(self.tempdir.name) / "best_model_rl.pth"
+        explicit.write_text("override", encoding="utf-8")
+        current.write_text("current", encoding="utf-8")
+
+        info = trainer_runtime.resolve_training_init_info(
+            logger,
+            env={"HEXTITAN_TRAIN_INIT_PTH": str(explicit)},
+            current_checkpoint=str(current),
+            recovered_checkpoints=[],
+        )
+
+        self.assertEqual(info["source"], "explicit_override")
+        self.assertEqual(info["path"], str(explicit))
+
+    def test_prune_duplicate_model_files_removes_hash_duplicates(self):
+        logger, _ = self.make_logger()
+        model_dir = Path(self.tempdir.name) / "opponent_pool"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        primary = model_dir / "accepted_iter_10021.onnx"
+        duplicate_a = model_dir / "anchor_v2_rl.onnx"
+        duplicate_b = model_dir / "accepted_iter_10022.onnx"
+        primary.write_bytes(b"baseline")
+        duplicate_a.write_bytes(b"same-model")
+        duplicate_b.write_bytes(b"same-model")
+
+        removed = trainer_runtime.prune_duplicate_model_files(
+            [str(primary), str(duplicate_a), str(duplicate_b)],
+            protected_paths=[str(primary)],
+            log=logger,
+        )
+
+        self.assertEqual(removed, [str(duplicate_b)])
+        self.assertTrue(primary.exists())
+        self.assertTrue(duplicate_a.exists())
+        self.assertFalse(duplicate_b.exists())
 
 
 if __name__ == "__main__":

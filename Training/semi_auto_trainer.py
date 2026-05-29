@@ -36,7 +36,9 @@ from trainer_runtime import (
     collect_selfplay_stats,
     evaluate_staged_candidate,
     log_training_runtime,
+    prune_duplicate_model_files,
     resolve_engine_executable,
+    resolve_training_init_info as resolve_shared_training_init_info,
     run_logged_arena_command,
     run_training_python,
     write_iteration_summary,
@@ -289,6 +291,24 @@ def update_opponent_pool(iteration, log):
         os.remove(stale)
         log.info(f"Opponent pool pruned: {os.path.basename(stale)}")
 
+    prune_opponent_pool_duplicates(log)
+
+
+def prune_opponent_pool_duplicates(log, *, include_current_primary=False):
+    """Remove duplicate ONNX contents from the self-play opponent pool."""
+    model_paths = sorted(glob.glob(os.path.join(OPPONENT_POOL_DIR, "*.onnx")))
+    protected_paths = [PRIMARY_BASELINE_ONNX]
+    if include_current_primary and os.path.exists(BEST_ONNX):
+        model_paths.append(BEST_ONNX)
+        protected_paths.append(BEST_ONNX)
+    else:
+        protected_paths.append(SECONDARY_POOL_ANCHOR_ONNX)
+    return prune_duplicate_model_files(
+        model_paths,
+        protected_paths=protected_paths,
+        log=log,
+    )
+
 
 def sync_anchor_opponent_pool(log):
     """Refresh the stable v2 anchor used for future self-play and trend Arenas."""
@@ -311,6 +331,7 @@ def sync_anchor_opponent_pool(log):
         "Opponent pool anchor synced: "
         f"{os.path.basename(SECONDARY_POOL_ANCHOR_ONNX)}"
     )
+    prune_opponent_pool_duplicates(log)
 
 
 def resolve_training_init_pth(log):
@@ -339,41 +360,13 @@ def resolve_training_init_pth(log):
 
 def resolve_training_init_info(log):
     """Resolve the init checkpoint and keep a structured record for summaries."""
-    explicit = os.getenv("HEXTITAN_TRAIN_INIT_PTH")
-    if explicit:
-        if os.path.exists(explicit):
-            log.info(f"Training init override: {explicit}")
-            return {
-                "source": "explicit_override",
-                "path": explicit,
-                "used_env_var": "HEXTITAN_TRAIN_INIT_PTH",
-            }
-        log.warning(
-            "Requested HEXTITAN_TRAIN_INIT_PTH not found: "
-            f"{explicit}. Falling back to local lineage."
-        )
-        return {
-            "missing_override_path": explicit,
-            "source": "missing_explicit_override",
-            "used_env_var": "HEXTITAN_TRAIN_INIT_PTH",
-        }
-
-    for candidate in RECOVERED_10021_PTH_CANDIDATES:
-        if os.path.exists(candidate):
-            log.info(f"Recovered 10021 training init checkpoint: {candidate}")
-            return {
-                "source": "recovered_10021_lineage",
-                "path": candidate,
-            }
-
-    log.info(
-        "No recovered 10021 .pth found locally. "
-        "Training will continue from the current RL lineage."
+    return resolve_shared_training_init_info(
+        log,
+        env=os.environ,
+        current_checkpoint=BEST_PTH,
+        recovered_checkpoints=RECOVERED_10021_PTH_CANDIDATES,
+        exists_fn=os.path.exists,
     )
-    return {
-        "source": "current_rl_lineage",
-        "path": None,
-    }
 
 
 def build_training_env(log):
@@ -443,11 +436,12 @@ def run_arena_stage(
         f"candidate vs baseline ({num_games} games)..."
     )
     return run_logged_arena_command(
-        [arena_exe, best_model, candidate_model, str(num_games)],
+        [arena_exe, best_model, candidate_model, str(num_games), "--eval-mode"],
         log=log,
         cwd=PROJECT_ROOT,
         result_path=result_path,
         metadata={
+            "arena_mode": "deterministic_eval",
             "arena_exe": arena_exe,
             "best_model": best_model,
             "candidate_model": candidate_model,

@@ -7,6 +7,7 @@ Input format (per line):
     {
         "game_id": int,
         "winner": 1|2,
+        "primary_player": 0|1|2,        # optional; 0 keeps all samples
         "opening_moves": [int, ...],   # optional forced-opening prefix
         "moves": [int, ...],           # searched moves after the prefix
         "policies": [[121 floats], ...]
@@ -37,6 +38,24 @@ NUM_ACTIONS = BOARD_SIZE * BOARD_SIZE  # 121
 # =============================================================================
 # Board State Reconstruction
 # =============================================================================
+def resolve_primary_player(game):
+    """Return the actor role whose samples should be kept for this game."""
+    try:
+        return int(game.get('primary_player') or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def current_player_after_moves(move_count):
+    """Return the side to move after `move_count` plies (1 = Red, 2 = Blue)."""
+    return 1 if move_count % 2 == 0 else 2
+
+
+def should_keep_sample(primary_player, current_player):
+    """Keep only the actor's own samples unless the game is legacy/unlabeled."""
+    return primary_player == 0 or primary_player == current_player
+
+
 def reconstruct_board(moves_so_far, board_size=11):
     """
     Reconstruct the board state after a sequence of integer moves.
@@ -161,7 +180,16 @@ def count_total_samples(input_file):
     with open(input_file, 'r', encoding='utf-8') as f:
         for line in f:
             game = json.loads(line)
-            total += len(game['moves']) * 2  # Original + augmentation
+            opening_moves = game.get('opening_moves', [])
+            moves = game['moves']
+            primary_player = resolve_primary_player(game)
+
+            for step_idx in range(len(moves)):
+                current_player = current_player_after_moves(
+                    len(opening_moves) + step_idx
+                )
+                if should_keep_sample(primary_player, current_player):
+                    total += 2  # Original + augmentation
             num_games += 1
 
     return total, num_games
@@ -181,8 +209,15 @@ def process_and_write(input_file, x_mm, pi_mm, v_mm):
             moves = game['moves']
             policies = game['policies']
             winner = game['winner']
+            primary_player = resolve_primary_player(game)
 
             for step_idx in range(len(moves)):
+                current_player = current_player_after_moves(
+                    len(opening_moves) + step_idx
+                )
+                if not should_keep_sample(primary_player, current_player):
+                    continue
+
                 # Reconstruct board state before this move
                 board, current_player = reconstruct_board(
                     opening_moves + moves[:step_idx], BOARD_SIZE

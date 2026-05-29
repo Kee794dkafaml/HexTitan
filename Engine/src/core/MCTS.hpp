@@ -519,14 +519,6 @@ public:
         std::vector<float> policyDistribution;  // Size 121, sums to 1.0
     };
 
-    /// Run parallel MCTS for self-play data generation.
-    ///
-    /// Key differences from getBestMove():
-    ///   1. Fixed simulation count (not time-limited).
-    ///   2. No early termination (we want full policy distributions).
-    ///   3. Dirichlet noise at root for exploration (alpha=0.3, eps=0.25).
-    ///   4. Temperature-based move sampling for diverse trajectories.
-    ///   5. Returns the full 121-element visit-count policy vector.
     [[nodiscard]] static SearchResult runSelfPlaySearch(
             const HexBoard& rootState,
             hextitan::NeuralNet* net,
@@ -535,12 +527,55 @@ public:
             int numThreads = 6,
             int batchSize = 8)
     {
-        assert(net != nullptr);
+        return runFixedSimulationSearch(
+            rootState, net, simulations, temperature, numThreads, batchSize,
+            true, true);
+    }
 
+    [[nodiscard]] static SearchResult runEvaluationSearch(
+            const HexBoard& rootState,
+            hextitan::NeuralNet* net,
+            int simulations = 400,
+            int numThreads = 6,
+            int batchSize = 8)
+    {
+        return runFixedSimulationSearch(
+            rootState, net, simulations, 0.01f, numThreads, batchSize,
+            false, false);
+    }
+
+private:
+    [[nodiscard]] static SearchResult makeForcedMoveResult(int move)
+    {
+        SearchResult result;
+        result.selectedMove = move;
+        result.policyDistribution.assign(NUM_CELLS, 0.0f);
+        if (move >= 0 && move < NUM_CELLS) {
+            result.policyDistribution[move] = 1.0f;
+        }
+        return result;
+    }
+
+    [[nodiscard]] static SearchResult runFixedSimulationSearch(
+            const HexBoard& rootState,
+            hextitan::NeuralNet* net,
+            int simulations,
+            float temperature,
+            int numThreads,
+            int batchSize,
+            bool addDirichletNoise,
+            bool sampleWithTemperature)
+    {
+        const int onlyLegalMove = findOnlyLegalMove(rootState);
+        if (onlyLegalMove >= 0) {
+            return makeForcedMoveResult(onlyLegalMove);
+        }
+
+        assert(net != nullptr);
         auto root = std::make_unique<MCTSNode>();
         std::mt19937 rng(std::random_device{}());
 
-        // -- 1. Pre-expand root and apply Dirichlet noise -----------------
+        // -- 1. Pre-expand root and optionally apply Dirichlet noise -------
         {
             std::vector<float> tensorBuffer;
             tensorBuffer.reserve(3 * NUM_CELLS);
@@ -549,10 +584,8 @@ public:
 
             expandChildren(root.get(), rootState, rootOutput);
 
-            // Dirichlet noise: P'(s,a) = (1 - eps) * P_nn(s,a) + eps * eta
-            //   where eta ~ Dir(alpha), alpha = 0.3, eps = 0.25.
             const size_t numChildren = root->children.size();
-            if (numChildren > 0) {
+            if (addDirichletNoise && numChildren > 0) {
                 constexpr float alpha   = 0.3f;
                 constexpr float epsilon = 0.25f;
 
@@ -607,7 +640,7 @@ public:
             return result;
         }
 
-        if (temperature > 0.1f) {
+        if (sampleWithTemperature && temperature > 0.1f) {
             // Temperature sampling: Prob(a) = N(a)^(1/tau) / sum(N(b)^(1/tau))
             const float invTemp = 1.0f / temperature;
             std::vector<float> weights;
@@ -663,7 +696,6 @@ public:
         return result;
     }
 
-private:
     // ------------------------------------------------------------------
     // workerLoop – one search thread's main loop.
     // Each iteration performs one full simulation: select → evaluate →

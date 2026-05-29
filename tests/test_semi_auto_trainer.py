@@ -107,8 +107,8 @@ class SemiAutoTrainerTests(unittest.TestCase):
         self.assertFalse(result["accepted"])
         self.assertEqual(run_arena.call_count, 2)
         write_skip.assert_called_once()
-        self.assertEqual(run_arena.call_args_list[0].args[0], ["arena.exe", "accepted_iter_10021.onnx", "candidate.onnx", "20"])
-        self.assertEqual(run_arena.call_args_list[1].args[0], ["arena.exe", "anchor_v2_rl.onnx", "candidate.onnx", "20"])
+        self.assertEqual(run_arena.call_args_list[0].args[0], ["arena.exe", "accepted_iter_10021.onnx", "candidate.onnx", "20", "--eval-mode"])
+        self.assertEqual(run_arena.call_args_list[1].args[0], ["arena.exe", "anchor_v2_rl.onnx", "candidate.onnx", "20", "--eval-mode"])
         fake_shutil.copy2.assert_called()
 
     def test_step_evaluate_and_update_runs_gate_and_trend_after_smoke_pass(self):
@@ -161,8 +161,8 @@ class SemiAutoTrainerTests(unittest.TestCase):
 
         self.assertFalse(result["accepted"])
         self.assertEqual(run_arena.call_count, 3)
-        self.assertEqual(run_arena.call_args_list[1].args[0], ["arena.exe", "accepted_iter_10021.onnx", "candidate.onnx", "100"])
-        self.assertEqual(run_arena.call_args_list[2].args[0], ["arena.exe", "anchor_v2_rl.onnx", "candidate.onnx", "20"])
+        self.assertEqual(run_arena.call_args_list[1].args[0], ["arena.exe", "accepted_iter_10021.onnx", "candidate.onnx", "100", "--eval-mode"])
+        self.assertEqual(run_arena.call_args_list[2].args[0], ["arena.exe", "anchor_v2_rl.onnx", "candidate.onnx", "20", "--eval-mode"])
         self.assertEqual(fake_shutil.copy2.call_count, 2)
 
     def test_build_training_env_uses_recovered_checkpoint_when_present(self):
@@ -179,6 +179,23 @@ class SemiAutoTrainerTests(unittest.TestCase):
 
         self.assertEqual(env["BASE"], "1")
         self.assertEqual(env["HEXTITAN_TRAIN_INIT_PTH"], "D:/fake/10021.pth")
+
+    def test_build_training_env_prefers_current_best_checkpoint(self):
+        logger, _ = self.make_logger()
+        current = Path(self.tempdir.name) / "best_model_rl.pth"
+        recovered = Path(self.tempdir.name) / "accepted_iter_10021.pth"
+        current.write_text("current", encoding="utf-8")
+        recovered.write_text("10021", encoding="utf-8")
+
+        with (
+            mock.patch.object(semi_auto_trainer, "BEST_PTH", str(current)),
+            mock.patch.object(semi_auto_trainer, "RECOVERED_10021_PTH_CANDIDATES", [str(recovered)]),
+            mock.patch.object(semi_auto_trainer.os, "environ", {}),
+        ):
+            env, info = semi_auto_trainer.build_training_env_with_info(logger)
+
+        self.assertEqual(info["source"], "current_rl_lineage")
+        self.assertEqual(env["HEXTITAN_TRAIN_INIT_PTH"], str(current))
 
     def test_step_train_returns_prepare_summary_with_controlled_runner(self):
         logger, _ = self.make_logger()

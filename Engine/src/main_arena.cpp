@@ -6,7 +6,7 @@
 // every game for fairness.  Outputs a parsable result line for the Python
 // orchestrator (auto_trainer.py).
 //
-// Usage: HexTitan_Arena.exe <best_model> <candidate_model> <num_games>
+// Usage: HexTitan_Arena.exe <best_model> <candidate_model> <num_games> [--eval-mode]
 // =============================================================================
 
 #include "core/MCTS.hpp"
@@ -64,26 +64,9 @@ static int getEnvInt(const char* name, int fallback, int minValue = 1)
     }
 }
 
-static float getEnvFloat(const char* name, float fallback, float minValue = 0.001f)
-{
-    const auto raw = getEnvString(name);
-    if (!raw) {
-        return fallback;
-    }
-
-    try {
-        return std::max(std::stof(*raw), minValue);
-    } catch (...) {
-        std::cerr << "[Arena] WARNING: Invalid float env " << name
-                  << "=" << *raw << ", using " << fallback << "\n";
-        return fallback;
-    }
-}
-
 static const int   SIMULATIONS_PER_MOVE = getEnvInt("HEXTITAN_ARENA_SIMS", 400);
 static const int   NUM_THREADS          = getEnvInt("HEXTITAN_ARENA_THREADS", 7);
 static const int   BATCH_SIZE           = getEnvInt("HEXTITAN_ARENA_BATCH", 16);
-static const float TEMPERATURE          = getEnvFloat("HEXTITAN_ARENA_TEMP", 0.01f);
 
 // ---------------------------------------------------------------------------
 // Entry point
@@ -91,15 +74,19 @@ static const float TEMPERATURE          = getEnvFloat("HEXTITAN_ARENA_TEMP", 0.0
 int main(int argc, char* argv[])
 {
     // ---- Argument parsing ------------------------------------------------
-    if (argc != 4) {
+    if (argc != 4 && argc != 5) {
         std::cerr << "Usage: " << argv[0]
-                  << " <best_model.onnx> <candidate_model.onnx> <num_games>\n";
+                  << " <best_model.onnx> <candidate_model.onnx> <num_games> [--eval-mode]\n";
         return 1;
     }
 
     const std::string bestPath      = argv[1];
     const std::string candidatePath = argv[2];
     const int numGames              = std::atoi(argv[3]);
+    if (argc == 5 && std::string(argv[4]) != "--eval-mode") {
+        std::cerr << "[Arena] ERROR: Unsupported option: " << argv[4] << "\n";
+        return 1;
+    }
 
     if (numGames <= 0) {
         std::cerr << "[Arena] ERROR: num_games must be a positive integer.\n";
@@ -123,7 +110,7 @@ int main(int argc, char* argv[])
               << "  Candidate model: " << candidatePath << "\n"
               << "  Games          : " << numGames << "\n"
               << "  Sims/move      : " << SIMULATIONS_PER_MOVE << "\n"
-              << "  Temperature    : " << TEMPERATURE << "\n"
+              << "  Search mode    : deterministic eval (no Dirichlet noise)\n"
               << "  Threads        : " << NUM_THREADS << "\n"
               << "=========================================================\n\n";
 
@@ -176,9 +163,13 @@ int main(int argc, char* argv[])
                     ? candidateNet.get()
                     : bestNet.get();
 
-            auto result = MCTS::runSelfPlaySearch(
+            auto result = MCTS::runEvaluationSearch(
                 board, activeNet, SIMULATIONS_PER_MOVE,
-                TEMPERATURE, NUM_THREADS, BATCH_SIZE);
+                NUM_THREADS, BATCH_SIZE);
+            if (result.selectedMove < 0) {
+                std::cerr << "[Arena] ERROR: Evaluation search returned no legal move.\n";
+                return 1;
+            }
 
             board.doMove(result.selectedMove);
 

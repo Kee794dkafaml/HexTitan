@@ -430,6 +430,45 @@ class AutoTrainerTests(unittest.TestCase):
         self.assertNotIn("accepted_iter_10022.onnx", snapshots)
         self.assertIn("accepted_iter_10033.onnx", snapshots)
 
+    def test_build_training_env_prefers_current_best_checkpoint(self):
+        logger, _ = self.make_logger()
+        current = Path(self.tempdir.name) / "best_model_rl.pth"
+        recovered = Path(self.tempdir.name) / "accepted_iter_10021.pth"
+        current.write_text("current", encoding="utf-8")
+        recovered.write_text("10021", encoding="utf-8")
+
+        with (
+            mock.patch.object(auto_trainer, "BEST_PTH", str(current)),
+            mock.patch.object(auto_trainer, "RECOVERED_10021_PTH_CANDIDATES", [str(recovered)]),
+            mock.patch.object(auto_trainer.os, "environ", {}),
+        ):
+            env, info = auto_trainer.build_training_env_with_info(logger)
+
+        self.assertEqual(info["source"], "current_rl_lineage")
+        self.assertEqual(env["HEXTITAN_TRAIN_INIT_PTH"], str(current))
+
+    def test_prune_opponent_pool_duplicates_preserves_secondary_anchor(self):
+        logger, _ = self.make_logger()
+        pool_dir = Path(self.tempdir.name) / "opponent_pool"
+        pool_dir.mkdir(parents=True, exist_ok=True)
+        primary = pool_dir / "accepted_iter_10021.onnx"
+        anchor = pool_dir / "anchor_v2_rl.onnx"
+        duplicate = pool_dir / "accepted_iter_10022.onnx"
+        primary.write_bytes(b"primary")
+        anchor.write_bytes(b"same-anchor")
+        duplicate.write_bytes(b"same-anchor")
+
+        with (
+            mock.patch.object(auto_trainer, "OPPONENT_POOL_DIR", str(pool_dir)),
+            mock.patch.object(auto_trainer, "PRIMARY_BASELINE_ONNX", str(primary)),
+            mock.patch.object(auto_trainer, "SECONDARY_POOL_ANCHOR_ONNX", str(anchor)),
+        ):
+            removed = auto_trainer.prune_opponent_pool_duplicates(logger)
+
+        self.assertEqual(removed, [str(duplicate)])
+        self.assertTrue(anchor.exists())
+        self.assertFalse(duplicate.exists())
+
     def test_auto_trainer_lock_rejects_active_instance(self):
         lock_path = Path(self.tempdir.name) / "auto_trainer.lock"
         lock_path.write_text(json.dumps({"pid": 4242}), encoding="utf-8")
